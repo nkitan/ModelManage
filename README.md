@@ -1,0 +1,210 @@
+# ModelManage
+
+A zero-dependency Python CLI for managing a local AI model library: creating numbered download manifests (`t` files), generating `dw<X>.sh` download scripts, monitoring running `tmux` download sessions, symlinking models into a flat index, deduplicating GGUF files, and safely cleaning up disk space.
+
+## Features
+
+- **Manifest (`t` file) management**: Auto-increment and create blank `dws/ts/t<N>` files, list existing manifests, inspect parsed entries, and validate syntax.
+- **Download script (`dw<X>.sh`) generation**: Auto-number scripts based on `dws/`, convert Hugging Face repos/directories/files, direct URLs, and GitHub repos into `aria2c`, `hf download`, and `git clone` commands with automatic HF token discovery and tmux wrapping.
+- **Tmux session monitoring**: List running tmux sessions with active processes and latest download progress lines, inspect pane logs, attach/kill sessions, or watch a live auto-refreshing dashboard.
+- **Model linking (`all/`)**: Scan model categories for `.gguf` (or custom extensions), symlink into `all/`, prune dangling links, detect filename collisions, and support `--dry-run` / `--rebuild`.
+- **Safe model cleanup**: Dry-run by default (`--apply` to execute). Detects dangling symlinks, stale partial downloads (`*.aria2`, `*.part`, `*.tmp`), empty directories, and weightless/code-only repositories.
+- **HDD-friendly GGUF deduplication**: 3-stage pipeline (size grouping -> 3-point sample hash -> full hash) with persistent SQLite cache, supporting both byte-exact and tensor-payload duplicate detection, plus optional `--action symlink|delete`.
+- **Workspace stats**: Per-category disk usage, model weight counts, symlink health, and next `t`/`dw` numbers at a glance.
+
+## Requirements
+
+- Python 3.10+ (no required third-party dependencies)
+- Runtime tools used by generated scripts / monitoring: `bash`, `tmux`, `aria2c`, `hf` (Hugging Face CLI), `git`
+- Optional: `blake3` (`pip install '.[fast-hash]'`) for faster GGUF hashing (automatically falls back to stdlib `blake2b` when not installed)
+
+## Quickstart
+
+See [docs/QUICKSTART.md](docs/QUICKSTART.md) for a 5-minute walkthrough and command cheat sheet.
+
+## Installation
+
+Install editable from the repository root:
+
+```bash
+cd /mnt/modelsext/models/ModelManage
+pip install -e .
+```
+
+Or with `uv`:
+
+```bash
+uv tool install -e /mnt/modelsext/models/ModelManage
+```
+
+Once installed, both `modelmanage` and the short alias `mm` are available on your `PATH`. You can also invoke it without installing via:
+
+```bash
+PYTHONPATH=src python3 -m modelmanage --help
+```
+
+## Workspace Configuration
+
+By default, `modelmanage` uses the current working directory as the models root (`--root`), with:
+
+- `<root>/dws/` for `dw*.sh` scripts (`--dws-dir`)
+- `<root>/dws/ts/` for `t*` manifests (`--ts-dir`)
+- `<root>/all/` for flattened model symlinks (`--all-dir`)
+- `<root>/../datasets/` (sibling `datasets/` directory on the same mount) for datasets (`--datasets-dir`)
+
+You can override these via CLI flags or environment variables:
+
+```bash
+export MODELMANAGE_ROOT=/mnt/modelsext/models
+export MODELMANAGE_DATASETS_DIR=/mnt/modelsext/datasets
+export MODELMANAGE_DWS_DIR=/mnt/modelsext/models/dws
+export MODELMANAGE_TS_DIR=/mnt/modelsext/models/dws/ts
+export MODELMANAGE_ALL_DIR=/mnt/modelsext/models/all
+```
+
+Because `datasets` defaults to the sibling directory of `--root`, mounting the external drive at any mount point (e.g. `/mnt/modelsext`, `/media/user/ext`) automatically resolves `<mount>/models` -> `<mount>/datasets`. Generated `dw<X>.sh` scripts also honor `MODELS_ROOT` and `DATASETS_ROOT` environment overrides at runtime.
+
+## Usage
+
+### 1. Manifest (`t`) Files
+
+```bash
+# Create the next blank t<N> file (e.g. t21 if t1..t20 exist in dws/ts)
+mm t new
+mm new-t                    # top-level shortcut
+
+# Create and immediately open in $EDITOR, or pre-populate with template/categories
+mm t new --edit
+mm t new --template
+mm t new --categories text,image,video
+
+# List, inspect, and validate manifests
+mm t list
+mm t show                   # defaults to latest t file
+mm t show t20
+mm t validate t20
+```
+
+#### Manifest Syntax
+
+```text
+# Comments and blank lines are ignored
+image:
+markldn/Unlimited-SVG-GGUF                                                    # Whole HF repo -> hf download
+https://huggingface.co/unsloth/Model-GGUF/resolve/main/Model-Q8_0.gguf        # Direct URL -> aria2c
+
+video:
+-MySubfolder                                                                  # Optional child folder
+https://github.com/org/repo.git                                               # Git repo -> git clone
+unsloth/Foo-GGUF/Foo-Q8_0.gguf                                                # Exact HF file -> aria2c + HF token
+AtomicChat/Ling-3.0-GGUF/AD-IQ3_M                                             # HF subdirectory -> hf download --include
+
+datasets:                                                                     # Stored in <mount>/datasets (DATASETS_ROOT)
+HuggingFaceFW/fineweb                                                         # HF dataset repo -> hf download --repo-type dataset
+org/MyDataset/train.parquet                                                   # Exact HF dataset file -> aria2c
+datasets/vision:                                                              # Stored in DATASETS_ROOT/vision
+-OCR
+https://huggingface.co/datasets/org/ocr-ds/resolve/main/shard-000.parquet
+```
+
+### 2. Generating & Running `dw<X>.sh` Scripts
+
+```bash
+# Auto-generate the next dw<X>.sh in dws/ from the latest t file
+mm dw generate
+mm gen                      # top-level shortcut
+
+# Generate from a specific t file
+mm dw generate t20
+
+# Generate into the models root directory instead of dws/, or print to stdout
+mm dw generate t20 --in-root
+mm dw generate t20 --stdout
+
+# Generate and immediately launch in a detached tmux session
+mm dw generate t20 --run
+
+# List existing dw*.sh scripts or run one in tmux
+mm dw list
+mm dw run dw24.sh
+```
+
+Each auto-numbered `dw<X>.sh` defaults its tmux session name to `dw<X>` (override with `--session NAME`), allowing multiple download batches to run concurrently in separate tmux sessions.
+
+### 3. Monitoring Tmux Sessions
+
+```bash
+# Show all running tmux sessions, active process, uptime, and latest output line
+mm tmux list
+mm tmux list --filter 'dw*'
+mm tmux list --json
+
+# Live auto-refreshing dashboard
+mm tmux watch
+mm monitor                  # top-level shortcut
+mm monitor --filter 'dw*' --interval 2 --lines 6
+mm monitor --once           # single snapshot
+
+# Inspect logs, attach, or kill a session
+mm tmux logs dw24 -n 50
+mm tmux attach dw24
+mm tmux kill dw24
+```
+
+### 4. Model Linking, Cleanup, Deduplication & Stats
+
+```bash
+# Symlink all .gguf files into all/ (pruning broken links)
+mm link --dry-run
+mm link
+mm link --rebuild --verbose
+mm link --ext .gguf,.safetensors
+
+# Safe cleanup (strictly dry-run unless --apply is passed)
+mm cleanup                           # dangling links, partial downloads, empty dirs
+mm cleanup --all                     # also flag weightless/code-only model subdirs
+mm cleanup --partial --min-age-hours 12 --apply
+mm cleanup --all --apply
+
+# HDD-friendly GGUF deduplication
+mm dedupe                            # exact + tensor-payload scan
+mm dedupe --mode exact --quick-only  # fast sampled pre-check
+mm dedupe --mode exact --action symlink           # preview replacing dupes with symlinks
+mm dedupe --mode exact --action symlink --apply   # execute
+
+# Workspace summary
+mm stats
+```
+
+## Repository Layout
+
+```text
+ModelManage/
+├── pyproject.toml              # Package metadata and CLI entry points (`modelmanage`, `mm`)
+├── README.md
+├── LICENSE
+├── src/modelmanage/
+│   ├── cli.py                  # Command-line interface & subcommand wiring
+│   ├── config.py               # Workspace path resolution
+│   ├── manifest.py             # t-file creation, numbering, parsing, and validation
+│   ├── generator.py            # dw<X>.sh script numbering and generation
+│   ├── tmux_monitor.py         # Tmux session inspection and live watch dashboard
+│   ├── linker.py               # Flat all/ directory model symlinking
+│   ├── cleanup.py              # Dry-run-first cleanup detectors and executor
+│   ├── dedupe.py               # 3-stage cached GGUF duplicate finder
+│   ├── stats.py                # Disk usage and inventory summary
+│   └── formatting.py           # Terminal tables, sizes, and ANSI styling
+├── tests/                      # Unit and end-to-end CLI tests
+├── dws/                        # Historical dw*.sh scripts and ts/t* manifests
+└── legacy/                     # Original standalone shell/Python scripts
+```
+
+## Running Tests
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
