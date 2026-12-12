@@ -1,0 +1,913 @@
+"""Command-line interface for ModelManage."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from . import __version__
+from .cleanup import (
+    CleanupItem,
+    execute_cleanup,
+    find_dangling_symlinks,
+    find_empty_dirs,
+    find_partial_downloads,
+    find_weightless_repos,
+)
+from .config import WorkspaceConfig
+from .dedupe import (
+    DEFAULT_CHUNK_MIB,
+    DEFAULT_SAMPLE_MIB,
+    HASH_ALGO,
+    MIB,
+    connect_cache,
+    deduplicate_exact_groups,
+    default_cache_db,
+    find_duplicates,
+    scan_ggufs,
+)
+from .formatting import Style, format_bytes, format_timestamp, render_table
+from .generator import (
+    generate_dw_file,
+    list_dw_files,
+    next_dw_number,
+    resolve_dw_file,
+)
+from .linker import link_models
+from .manifest import (
+    create_t_file,
+    list_t_files,
+    next_t_number,
+    parse_manifest_file,
+    resolve_t_file,
+)
+from .stats import collect_stats
+from .tmux_monitor import (
+    TmuxError,
+    attach_session,
+    capture_pane,
+    kill_session,
+    list_sessions,
+    render_sessions_table,
+    start_script_session,
+    watch_sessions,
+)
+
+
+def _open_in_editor(path: Path) -> None:
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
+    cmd = shlex.split(editor) + [str(path)]
+    subprocess.run(cmd, check=False)
+
+
+# ---------------------------------------------------------------------------
+# Command handlers
+# ---------------------------------------------------------------------------
+
+
+def _cmd_t_new(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    categories = None
+    if args.categories:
+        categories = [c.strip() for c in args.categories.split(",") if c.strip()]
+
+    created = create_t_file(
+        config.ts_dir,
+        number=args.number,
+        template=args.template,
+        categories=categories,
+        force=args.force,
+    )
+    print(f"{Style.green('Created')} {created}")
+    if args.edit:
+        _open_in_editor(created)
+    return 0
+
+
+def _cmd_t_list(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    files = list_t_files(config.ts_dir)
+    if not files:
+        print(f"No numbered t files found in {config.ts_dir}")
+        print(f"Next available: t{next_t_number(config.ts_dir)}")
+        return 0
+
+    rows: list[list[str]] = []
+    for info in files:
+        parsed = parse_manifest_file(info.path)
+        cats = ", ".join(parsed.categories[:4])
+        if len(parsed.categories) > 4:
+            cats += f" (+{len(parsed.categories) - 4})"
+        rows.append(
+            [
+                info.path.name,
+                str(len(parsed.entries)),
+                str(len(parsed.warnings)),
+                cats or "-",
+                format_bytes(info.size),
+                format_timestamp(info.mtime),
+            ]
+        )
+    print(
+        render_table(
+            ["FILE", "ENTRIES", "WARNINGS", "CATEGORIES", "SIZE", "MODIFIED"],
+            rows,
+            right_align={1, 2, 4},
+        )
+    )
+    print(Style.dim(f"\nDirectory: {config.ts_dir}  |  Next: t{next_t_number(config.ts_dir)}"))
+    return 0
+
+
+def _cmd_t_show(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    path = resolve_t_file(config.ts_dir, args.ref)
+    parsed = parse_manifest_file(path)
+
+    print(Style.bold(f"Manifest: {path}"))
+    print(
+        f"Entries: {len(parsed.entries)}  |  "
+        f"Categories: {', '.join(parsed.categories) or '-'}  |  "
+        f"Warnings: {len(parsed.warnings)}"
+    )
+    print()
+
+    if parsed.entries:
+        rows = [
+            [
+                str(e.line_number),
+                f"{e.kind} (dataset)" if e.storage == "datasets" else e.kind,
+                (
+                    f"datasets/{e.base_dir}" if e.base_dir else "datasets"
+                )
+                if e.storage == "datasets"
+                else e.base_dir,
+                e.filename or e.target_dir or "-",
+                e.raw if len(e.raw) <= 64 else e.raw[:61] + "...",
+            ]
+            for e in parsed.entries
+        ]
+        print(render_table(["LINE", "TYPE", "DEST", "TARGET", "SOURCE"], rows, right_align={0}))
+    else:
+        print(Style.dim("(no download entries)"))
+
+    if parsed.warnings:
+        print()
+        print(Style.yellow("Warnings:"))
+        for w in parsed.warnings:
+            print(f"  line {w.line_number}: {w.message}")
+    return 0
+
+
+def _cmd_t_validate(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    path = resolve_t_file(config.ts_dir, args.ref)
+    parsed = parse_manifest_file(path)
+    if parsed.warnings:
+        print(Style.red(f"Validation found {len(parsed.warnings)} issue(s) in {path}:"))
+        for w in parsed.warnings:
+            print(f"  line {w.line_number}: {w.message}")
+        return 1
+    print(Style.green(f"OK: {path} ({len(parsed.entries)} valid entries)"))
+    return 0
+
+
+def _cmd_dw_generate(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    input_path = resolve_t_file(config.ts_dir, args.input)
+    output_path = None
+    stdout_only = bool(args.stdout)
+
+    if args.output == "-":
+        stdout_only = True
+    elif args.output:
+        output_path = Path(args.output)
+
+    output_dir = None
+    if args.in_root:
+        output_dir = config.root
+    elif args.output_dir:
+        output_dir = Path(args.output_dir)
+
+    models_root = Path(args.models_root).expanduser().resolve() if args.models_root else config.root
+    if args.datasets_root:
+        datasets_root = Path(args.datasets_root).expanduser().resolve()
+    elif (
+        args.models_root
+        and args.datasets_dir is None
+        and not os.environ.get("MODELMANAGE_DATASETS_DIR")
+    ):
+        datasets_root = models_root.parent / "datasets"
+    else:
+        datasets_root = config.datasets_dir
+
+    result = generate_dw_file(
+        input_path,
+        dws_dir=config.dws_dir,
+        models_root=models_root,
+        datasets_root=datasets_root,
+        output_path=output_path,
+        output_dir=output_dir,
+        number=args.number,
+        session_name=args.session,
+        force=args.force,
+        stdout_only=stdout_only,
+    )
+
+    if stdout_only:
+        sys.stdout.write(result.content)
+        return 0
+
+    assert result.output_path is not None
+    print(f"{Style.green('Generated')} {result.output_path}")
+    print(
+        f"  Source:   {input_path}\n"
+        f"  Entries:  {len(result.manifest.entries)}\n"
+        f"  Warnings: {len(result.manifest.warnings)}\n"
+        f"  Session:  {result.session_name}\n"
+        f"  Root:     {models_root}\n"
+        f"  Datasets: {datasets_root}"
+    )
+
+    if result.manifest.warnings:
+        print(Style.yellow("\nManifest warnings:"))
+        for w in result.manifest.warnings:
+            print(f"  line {w.line_number}: {w.message}")
+
+    if args.run:
+        start_script_session(result.output_path, result.session_name)
+        print(
+            f"\n{Style.green('Started')} tmux session '{result.session_name}'. "
+            f"Monitor with: modelmanage tmux watch"
+        )
+    return 0
+
+
+def _cmd_dw_list(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    files = list_dw_files(config.dws_dir)
+    if not files:
+        print(f"No dw*.sh scripts found in {config.dws_dir}")
+        print(f"Next available: dw{next_dw_number(config.dws_dir, config.root)}.sh")
+        return 0
+
+    rows = [
+        [
+            info.name,
+            format_bytes(info.size),
+            format_timestamp(info.mtime),
+            str(info.path),
+        ]
+        for info in files
+    ]
+    print(render_table(["SCRIPT", "SIZE", "MODIFIED", "PATH"], rows, right_align={1}))
+    print(
+        Style.dim(
+            f"\nDirectory: {config.dws_dir}  |  Next: dw{next_dw_number(config.dws_dir, config.root)}.sh"
+        )
+    )
+    return 0
+
+
+def _cmd_dw_run(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    script_path = resolve_dw_file(config.dws_dir, args.ref, root_dir=config.root)
+    session_name = args.session or script_path.stem
+    start_script_session(script_path, session_name)
+    print(f"{Style.green('Started')} {script_path.name} in tmux session '{session_name}'.")
+    print(f"Attach: tmux attach -t {session_name}  |  Watch: modelmanage tmux watch")
+    return 0
+
+
+def _cmd_tmux_list(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    sessions = list_sessions(pattern=args.filter, include_preview=True)
+    if args.json:
+        print(json.dumps([s.to_dict() for s in sessions], indent=2))
+        return 0
+    if not sessions:
+        print("No matching tmux sessions are currently running.")
+        return 0
+    print(render_sessions_table(sessions))
+    return 0
+
+
+def _cmd_tmux_watch(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    return watch_sessions(
+        pattern=args.filter,
+        interval=args.interval,
+        tail_lines=args.lines,
+        once=args.once,
+    )
+
+
+def _cmd_tmux_logs(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    lines = capture_pane(args.session, lines=args.lines)
+    if not lines:
+        print(Style.dim(f"(no output captured from session '{args.session}')"))
+        return 0
+    print("\n".join(lines))
+    return 0
+
+
+def _cmd_tmux_attach(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    target = args.session
+    if not target:
+        sessions = list_sessions(include_preview=False)
+        if not sessions:
+            print("No tmux sessions are currently running.", file=sys.stderr)
+            return 1
+        if len(sessions) == 1:
+            target = sessions[0].name
+        else:
+            names = ", ".join(s.name for s in sessions)
+            print(
+                f"Multiple tmux sessions running ({names}). Specify one: modelmanage tmux attach <name>",
+                file=sys.stderr,
+            )
+            return 1
+    return attach_session(target)
+
+
+def _cmd_tmux_kill(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    kill_session(args.session)
+    print(f"{Style.green('Killed')} tmux session '{args.session}'.")
+    return 0
+
+
+def _cmd_link(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    target_dir = Path(args.target_dir).expanduser().resolve() if args.target_dir else config.all_dir
+    extensions = [e.strip() for e in args.ext.split(",") if e.strip()]
+    excludes = {d.strip() for d in (args.exclude or []) if d.strip()}
+
+    report = link_models(
+        config.root,
+        target_dir,
+        extensions=extensions,
+        exclude_dirs=excludes,
+        rebuild=args.rebuild,
+        prune=not args.no_prune,
+        relative=args.relative,
+        dry_run=args.dry_run,
+    )
+
+    mode = Style.yellow("[DRY-RUN]") if report.dry_run else Style.green("[DONE]")
+    print(f"{mode} Model linking: {report.root} -> {report.target_dir}")
+    print(
+        f"  Created:        {len(report.created)}\n"
+        f"  Already linked: {len(report.already_linked)}\n"
+        f"  Pruned broken:  {len(report.pruned)}\n"
+        f"  Cleared old:    {len(report.removed)}\n"
+        f"  Collisions:     {len(report.collisions)}"
+    )
+
+    if args.verbose:
+        for link_path, target in report.created:
+            print(f"  [LINK]  {link_path.name} -> {target}")
+        for link_path in report.pruned:
+            print(f"  [PRUNE] {link_path.name}")
+
+    if report.collisions:
+        print(Style.yellow("\nSkipped filename collisions:"))
+        for c in report.collisions:
+            print(f"  {c.filename}: kept {c.existing_target}, skipped {c.skipped_source}")
+    return 0
+
+
+def _cmd_cleanup(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    run_all = args.all
+    any_selected = (
+        args.dangling_links
+        or args.partial
+        or args.empty_dirs
+        or args.weightless_repos
+        or run_all
+    )
+
+    check_dangling = run_all or args.dangling_links or not any_selected
+    check_partial = run_all or args.partial or not any_selected
+    check_empty = run_all or args.empty_dirs or not any_selected
+    check_weightless = run_all or args.weightless_repos
+
+    items: list[CleanupItem] = []
+    seen_items: set[tuple[str, Path]] = set()
+    excludes = args.exclude or []
+    scan_roots = [config.root]
+    if config.datasets_dir.is_dir() and config.datasets_dir != config.root:
+        scan_roots.append(config.datasets_dir)
+
+    def _add_items(found: list[CleanupItem]) -> None:
+        for item in found:
+            key = (item.category, item.path)
+            if key not in seen_items:
+                seen_items.add(key)
+                items.append(item)
+
+    if check_dangling:
+        for scan_root in scan_roots:
+            _add_items(find_dangling_symlinks(scan_root, exclude_patterns=excludes))
+    if check_partial:
+        for scan_root in scan_roots:
+            _add_items(
+                find_partial_downloads(
+                    scan_root,
+                    min_age_hours=args.min_age_hours,
+                    exclude_patterns=excludes,
+                )
+            )
+    if check_empty:
+        for scan_root in scan_roots:
+            _add_items(find_empty_dirs(scan_root, exclude_patterns=excludes))
+    if check_weightless:
+        _add_items(find_weightless_repos(config.root, exclude_patterns=excludes))
+
+    summary = execute_cleanup(items, apply=args.apply)
+
+    header = (
+        Style.red("LIVE CLEANUP (--apply)")
+        if args.apply
+        else Style.yellow("DRY-RUN CLEANUP (pass --apply to execute)")
+    )
+    print(Style.bold(header))
+
+    if not summary.items:
+        print(Style.green("Nothing to clean up."))
+        return 0
+
+    rows = [
+        [
+            item.category,
+            item.action,
+            format_bytes(item.size_bytes),
+            str(item.path),
+            item.reason,
+        ]
+        for item in summary.items
+    ]
+    print()
+    print(render_table(["CATEGORY", "ACTION", "SIZE", "PATH", "REASON"], rows, right_align={2}))
+    print()
+
+    if args.apply:
+        print(
+            f"{Style.green('Executed:')} {len(summary.executed)}/{len(summary.items)} item(s)  |  "
+            f"Reclaimed: {Style.bold(format_bytes(summary.freed_bytes))}"
+        )
+    else:
+        print(
+            f"Candidates: {len(summary.items)} item(s)  |  "
+            f"Estimated reclaimable: {Style.bold(format_bytes(summary.total_bytes))}"
+        )
+
+    if summary.errors:
+        print(Style.red(f"\nErrors ({len(summary.errors)}):"))
+        for item, err in summary.errors:
+            print(f"  {item.path}: {err}")
+        return 1
+    return 0
+
+
+def _cmd_dedupe(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    scan_root = Path(args.path).expanduser().resolve() if args.path else config.root
+    if not scan_root.is_dir():
+        print(f"Error: not a directory: {scan_root}", file=sys.stderr)
+        return 2
+    if args.sample_mib <= 0 or args.chunk_mib <= 0:
+        print("Error: --sample-mib and --chunk-mib must be > 0", file=sys.stderr)
+        return 2
+    if args.action != "report" and args.quick_only:
+        print("Error: --action symlink/delete cannot be combined with --quick-only", file=sys.stderr)
+        return 2
+
+    sample_bytes = args.sample_mib * MIB
+    chunk_bytes = args.chunk_mib * MIB
+    cache_path = Path(args.cache).expanduser() if args.cache else default_cache_db()
+
+    files = scan_ggufs(scan_root)
+    if not args.quiet:
+        print(
+            f"Found {len(files)} GGUF file(s) under {scan_root} (hasher: {HASH_ALGO})",
+            file=sys.stderr,
+        )
+    if len(files) < 2:
+        print("Not enough GGUF files to compare.")
+        return 0
+
+    db = connect_cache(cache_path, sample_bytes)
+    try:
+        exact = []
+        payload = []
+
+        if args.mode in ("exact", "both"):
+            exact = find_duplicates(
+                files,
+                db,
+                kind="exact",
+                sample_bytes=sample_bytes,
+                chunk_bytes=chunk_bytes,
+                quick_only=args.quick_only,
+                quiet=args.quiet,
+            )
+            title = (
+                "Probable exact duplicates (sample match)"
+                if args.quick_only
+                else "Confirmed exact duplicates"
+            )
+            print(f"\n=== {title} ===")
+            if not exact:
+                print("None found.")
+            else:
+                for i, group in enumerate(exact, 1):
+                    wasted = group[0].size * (len(group) - 1)
+                    print(
+                        f"\nGroup {i}: {len(group)} byte-identical files "
+                        f"({format_bytes(wasted)} reclaimable)"
+                    )
+                    for fi in sorted(group, key=lambda x: str(x.path)):
+                        print(f"  {fi.path}")
+
+        if args.mode in ("payload", "both"):
+            payload = find_duplicates(
+                files,
+                db,
+                kind="payload",
+                sample_bytes=sample_bytes,
+                chunk_bytes=chunk_bytes,
+                quick_only=args.quick_only,
+                quiet=args.quiet,
+            )
+            if args.mode == "both" and not args.quick_only and exact:
+                exact_sets = {frozenset(str(x.path) for x in g) for g in exact}
+                payload = [
+                    g
+                    for g in payload
+                    if frozenset(str(x.path) for x in g) not in exact_sets
+                ]
+            title = (
+                "Probable identical tensor payloads (sample match)"
+                if args.quick_only
+                else "Identical tensor payloads (differing GGUF metadata)"
+            )
+            print(f"\n=== {title} ===")
+            if not payload:
+                print("None found.")
+            else:
+                for i, group in enumerate(payload, 1):
+                    print(f"\nGroup {i}: {len(group)} files with identical GGUF tensor payload")
+                    for fi in sorted(group, key=lambda x: str(x.path)):
+                        print(f"  {fi.path}")
+
+        if args.action in ("symlink", "delete") and exact:
+            ops = deduplicate_exact_groups(exact, action=args.action, apply=args.apply)
+            tag = Style.green("APPLIED") if args.apply else Style.yellow("DRY-RUN")
+            print(f"\n=== Deduplication ({args.action}) [{tag}] ===")
+            total_freed = 0
+            for op_name, dup_path, canonical_path, size in ops:
+                total_freed += size
+                print(f"  [{op_name.upper()}] {dup_path} -> keep {canonical_path} ({format_bytes(size)})")
+            print(f"Total space affected: {format_bytes(total_freed)}")
+            if not args.apply:
+                print("Pass --apply to execute these deduplication actions.")
+    finally:
+        db.close()
+
+    if args.quick_only:
+        print(
+            "\nNOTE: --quick-only uses sampled fingerprints and is not proof of "
+            "full-file equality. Re-run without it to confirm."
+        )
+    return 0
+
+
+def _cmd_stats(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    stats = collect_stats(config)
+    print(Style.bold(f"ModelManage Workspace: {stats.root}"))
+    print()
+
+    if stats.categories:
+        rows = [
+            [
+                c.name,
+                str(c.gguf_count),
+                str(c.weight_count),
+                str(c.total_files),
+                format_bytes(c.total_bytes),
+            ]
+            for c in stats.categories
+        ]
+        print(
+            render_table(
+                ["CATEGORY", "GGUF", "WEIGHTS", "FILES", "SIZE"],
+                rows,
+                right_align={1, 2, 3, 4},
+            )
+        )
+        print()
+
+    datasets_summary = (
+        f"{stats.datasets_dir} ({stats.dataset_files} files, {format_bytes(stats.dataset_bytes)})"
+        if stats.dataset_exists
+        else f"{stats.datasets_dir} (not created)"
+    )
+    print(
+        f"Total Size:     {Style.bold(format_bytes(stats.total_bytes))}\n"
+        f"Model Weights:  {stats.total_weights} ({stats.total_ggufs} GGUF)\n"
+        f"Datasets:       {datasets_summary}\n"
+        f"all/ Symlinks:  {stats.valid_links} valid, {stats.dangling_links} dangling\n"
+        f"Manifests (t):  {stats.t_count} (next: t{stats.next_t})\n"
+        f"Scripts (dw):   {stats.dw_count} (next: dw{stats.next_dw}.sh)"
+    )
+
+    try:
+        sessions = list_sessions(include_preview=False)
+        print(f"Tmux Sessions:  {len(sessions)}")
+    except TmuxError:
+        print("Tmux Sessions:  (unavailable)")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Argument parser construction
+# ---------------------------------------------------------------------------
+
+
+def _add_t_new_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "-n", "--number", type=int, default=None,
+        help="Explicit t file number (default: auto-increment next number in dws/ts)",
+    )
+    parser.add_argument(
+        "--template", action="store_true",
+        help="Populate with commented syntax examples instead of a blank file",
+    )
+    parser.add_argument(
+        "--categories", type=str, default=None,
+        help="Comma-separated category headers to pre-populate (e.g. text,image,video)",
+    )
+    parser.add_argument(
+        "-e", "--edit", action="store_true",
+        help="Open the newly created t file in $VISUAL / $EDITOR",
+    )
+    parser.add_argument(
+        "-f", "--force", action="store_true",
+        help="Overwrite if the target t file already exists",
+    )
+    parser.set_defaults(handler=_cmd_t_new)
+
+
+def _add_dw_generate_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "input", nargs="?", default=None,
+        help="Input t manifest (path, 't20', '20', or omit for latest in dws/ts)",
+    )
+    parser.add_argument(
+        "-o", "--output", type=str, default=None,
+        help="Explicit output script path, or '-' for stdout",
+    )
+    parser.add_argument(
+        "--output-dir", type=str, default=None,
+        help="Directory for auto-numbered dw<X>.sh (default: dws/)",
+    )
+    parser.add_argument(
+        "--in-root", action="store_true",
+        help="Write the auto-numbered dw<X>.sh into the models root directory instead of dws/",
+    )
+    parser.add_argument(
+        "-n", "--number", type=int, default=None,
+        help="Explicit dw<X>.sh number (default: auto-increment from dws/)",
+    )
+    parser.add_argument(
+        "--session", type=str, default=None,
+        help="Tmux session name embedded in the script (default: dw<X>)",
+    )
+    parser.add_argument(
+        "--models-root", type=str, default=None,
+        help="MODELS_ROOT path embedded in the generated script (default: workspace root)",
+    )
+    parser.add_argument(
+        "--datasets-root", type=str, default=None,
+        help="DATASETS_ROOT path embedded in the generated script (default: workspace datasets dir)",
+    )
+    parser.add_argument(
+        "--stdout", action="store_true",
+        help="Print generated script to stdout instead of writing a file",
+    )
+    parser.add_argument(
+        "-f", "--force", action="store_true",
+        help="Overwrite output file if it already exists",
+    )
+    parser.add_argument(
+        "--run", action="store_true",
+        help="Immediately launch the generated script in a detached tmux session",
+    )
+    parser.set_defaults(handler=_cmd_dw_generate)
+
+
+def _add_tmux_watch_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--filter", type=str, default=None,
+        help="Glob pattern to filter session names (e.g. 'dw*', 'hf_*')",
+    )
+    parser.add_argument(
+        "-i", "--interval", type=float, default=2.0,
+        help="Refresh interval in seconds (default: 2.0)",
+    )
+    parser.add_argument(
+        "-l", "--lines", type=int, default=5,
+        help="Recent output lines to show per session (default: 5)",
+    )
+    parser.add_argument(
+        "--once", action="store_true",
+        help="Render a single snapshot and exit",
+    )
+    parser.set_defaults(handler=_cmd_tmux_watch)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="modelmanage",
+        description="AI model downloading, manifest generation, tmux monitoring, linking, deduplication, and cleanup CLI.",
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "--root", type=str, default=None,
+        help="Models root directory (default: $MODELMANAGE_ROOT or current directory)",
+    )
+    parser.add_argument(
+        "--dws-dir", type=str, default=None,
+        help="Directory storing dw*.sh scripts (default: <root>/dws)",
+    )
+    parser.add_argument(
+        "--ts-dir", type=str, default=None,
+        help="Directory storing t* manifest files (default: <dws-dir>/ts)",
+    )
+    parser.add_argument(
+        "--all-dir", type=str, default=None,
+        help="Flat symlink index directory (default: <root>/all)",
+    )
+    parser.add_argument(
+        "--datasets-dir", type=str, default=None,
+        help="Datasets root directory (default: $MODELMANAGE_DATASETS_DIR or sibling 'datasets' next to --root)",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", metavar="<command>")
+
+    # 1. `t` manifest management
+    t_parser = subparsers.add_parser("t", help="Create, list, inspect, and validate t manifest files")
+    t_sub = t_parser.add_subparsers(dest="t_command", metavar="<subcommand>")
+
+    t_new = t_sub.add_parser("new", help="Create the next blank t<N> manifest file in dws/ts")
+    _add_t_new_args(t_new)
+
+    t_list = t_sub.add_parser("list", aliases=["ls"], help="List all t manifest files")
+    t_list.set_defaults(handler=_cmd_t_list)
+
+    t_show = t_sub.add_parser("show", help="Parse and display a t manifest (default: latest)")
+    t_show.add_argument("ref", nargs="?", default=None, help="Manifest path, 't20', or '20'")
+    t_show.set_defaults(handler=_cmd_t_show)
+
+    t_val = t_sub.add_parser("validate", help="Validate a t manifest for syntax issues")
+    t_val.add_argument("ref", nargs="?", default=None, help="Manifest path, 't20', or '20'")
+    t_val.set_defaults(handler=_cmd_t_validate)
+
+    # Shortcut: `new-t`
+    new_t_shortcut = subparsers.add_parser(
+        "new-t", help="Shortcut for `t new`: create the next blank t<N> file"
+    )
+    _add_t_new_args(new_t_shortcut)
+
+    # 2. `dw` download scripts
+    dw_parser = subparsers.add_parser("dw", help="Generate, list, and run dw<X>.sh download scripts")
+    dw_sub = dw_parser.add_subparsers(dest="dw_command", metavar="<subcommand>")
+
+    dw_gen = dw_sub.add_parser(
+        "generate", aliases=["gen"], help="Generate the next dw<X>.sh script from a t file"
+    )
+    _add_dw_generate_args(dw_gen)
+
+    dw_list = dw_sub.add_parser("list", aliases=["ls"], help="List dw*.sh download scripts")
+    dw_list.set_defaults(handler=_cmd_dw_list)
+
+    dw_run = dw_sub.add_parser("run", help="Launch a dw<X>.sh script in a detached tmux session")
+    dw_run.add_argument("ref", nargs="?", default=None, help="Script path, 'dw23.sh', or '23' (default: latest)")
+    dw_run.add_argument("--session", type=str, default=None, help="Custom tmux session name")
+    dw_run.set_defaults(handler=_cmd_dw_run)
+
+    # Shortcuts: `generate` / `gen`
+    gen_shortcut = subparsers.add_parser(
+        "generate", aliases=["gen"], help="Shortcut for `dw generate`"
+    )
+    _add_dw_generate_args(gen_shortcut)
+
+    # 3. `tmux` session monitoring
+    tmux_parser = subparsers.add_parser("tmux", help="Monitor, inspect, attach, and manage tmux sessions")
+    tmux_sub = tmux_parser.add_subparsers(dest="tmux_command", metavar="<subcommand>")
+
+    tmux_list = tmux_sub.add_parser(
+        "list", aliases=["ls", "status"], help="List running tmux sessions and latest output"
+    )
+    tmux_list.add_argument("--filter", type=str, default=None, help="Glob pattern to filter session names")
+    tmux_list.add_argument("--json", action="store_true", help="Output JSON")
+    tmux_list.set_defaults(handler=_cmd_tmux_list)
+
+    tmux_watch = tmux_sub.add_parser("watch", help="Live auto-refreshing monitor for tmux sessions")
+    _add_tmux_watch_args(tmux_watch)
+
+    tmux_logs = tmux_sub.add_parser(
+        "logs", aliases=["peek", "tail"], help="Capture recent output from a tmux session"
+    )
+    tmux_logs.add_argument("session", type=str, help="Tmux session or pane target")
+    tmux_logs.add_argument("-n", "--lines", type=int, default=40, help="Number of lines to capture (default: 40)")
+    tmux_logs.set_defaults(handler=_cmd_tmux_logs)
+
+    tmux_attach = tmux_sub.add_parser("attach", help="Attach to a tmux session")
+    tmux_attach.add_argument("session", nargs="?", default=None, help="Session name (optional if only one exists)")
+    tmux_attach.set_defaults(handler=_cmd_tmux_attach)
+
+    tmux_kill = tmux_sub.add_parser("kill", help="Kill a running tmux session")
+    tmux_kill.add_argument("session", type=str, help="Session name to terminate")
+    tmux_kill.set_defaults(handler=_cmd_tmux_kill)
+
+    # Shortcut: `monitor`
+    monitor_shortcut = subparsers.add_parser(
+        "monitor", help="Shortcut for `tmux watch`: live dashboard of running tmux sessions"
+    )
+    _add_tmux_watch_args(monitor_shortcut)
+
+    # 4. `link`
+    link_parser = subparsers.add_parser("link", help="Symlink model files (e.g. .gguf) into all/")
+    link_parser.add_argument("--target-dir", type=str, default=None, help="Destination link directory (default: <root>/all)")
+    link_parser.add_argument("--ext", type=str, default=".gguf", help="Comma-separated file extensions (default: .gguf)")
+    link_parser.add_argument("--exclude", action="append", default=[], help="Directory name to exclude (repeatable)")
+    link_parser.add_argument("--rebuild", action="store_true", help="Clear existing symlinks in target dir before relinking")
+    link_parser.add_argument("--no-prune", action="store_true", help="Do not remove broken symlinks")
+    link_parser.add_argument("--relative", action="store_true", help="Create relative symlinks instead of absolute")
+    link_parser.add_argument("--dry-run", action="store_true", help="Preview changes without modifying disk")
+    link_parser.add_argument("-v", "--verbose", action="store_true", help="Print each created/pruned link")
+    link_parser.set_defaults(handler=_cmd_link)
+
+    # 5. `cleanup`
+    clean_parser = subparsers.add_parser(
+        "cleanup", help="Find and clean dangling links, partial downloads, empty dirs, and weightless repos (dry-run by default)"
+    )
+    clean_parser.add_argument("--dangling-links", action="store_true", help="Check for broken symlinks")
+    clean_parser.add_argument("--partial", action="store_true", help="Check for incomplete download files (*.aria2, *.part, *.tmp)")
+    clean_parser.add_argument("--empty-dirs", action="store_true", help="Check for empty directories")
+    clean_parser.add_argument("--weightless-repos", action="store_true", help="Check for model subdirectories containing zero weight files")
+    clean_parser.add_argument("--all", action="store_true", help="Run all cleanup checks")
+    clean_parser.add_argument("--min-age-hours", type=float, default=0.0, help="Only flag partial downloads older than N hours")
+    clean_parser.add_argument("--exclude", action="append", default=[], help="Glob pattern to exclude (repeatable)")
+    clean_parser.add_argument("--apply", action="store_true", help="Execute deletions (default is dry-run)")
+    clean_parser.set_defaults(handler=_cmd_cleanup)
+
+    # 6. `dedupe`
+    dedupe_parser = subparsers.add_parser("dedupe", help="HDD-friendly recursive GGUF duplicate finder")
+    dedupe_parser.add_argument("path", nargs="?", default=None, help="Root directory to scan (default: workspace root)")
+    dedupe_parser.add_argument("--mode", choices=("exact", "payload", "both"), default="both", help="Duplicate check mode (default: both)")
+    dedupe_parser.add_argument("--sample-mib", type=int, default=DEFAULT_SAMPLE_MIB, help="MiB per first/mid/last sample (default: 4)")
+    dedupe_parser.add_argument("--chunk-mib", type=int, default=DEFAULT_CHUNK_MIB, help="Full-hash read chunk in MiB (default: 16)")
+    dedupe_parser.add_argument("--cache", type=str, default=None, help="SQLite cache path")
+    dedupe_parser.add_argument("--quick-only", action="store_true", help="Stop after sampled fingerprints")
+    dedupe_parser.add_argument("--action", choices=("report", "symlink", "delete"), default="report", help="Action on confirmed exact duplicates (default: report)")
+    dedupe_parser.add_argument("--apply", action="store_true", help="Execute --action symlink/delete (default is dry-run)")
+    dedupe_parser.add_argument("-q", "--quiet", action="store_true", help="Suppress progress messages on stderr")
+    dedupe_parser.set_defaults(handler=_cmd_dedupe)
+
+    # 7. `stats`
+    stats_parser = subparsers.add_parser("stats", help="Show workspace disk usage, model counts, link health, and script counts")
+    stats_parser.set_defaults(handler=_cmd_stats)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not getattr(args, "handler", None):
+        # Print subcommand help if a group was invoked without a subcommand
+        if args.command in {"t", "dw", "tmux"}:
+            parser.parse_args([args.command, "--help"])
+        else:
+            parser.print_help()
+        return 0
+
+    config = WorkspaceConfig.resolve(
+        root=args.root,
+        dws_dir=args.dws_dir,
+        ts_dir=args.ts_dir,
+        all_dir=args.all_dir,
+        datasets_dir=args.datasets_dir,
+    )
+
+    try:
+        return args.handler(args, config)
+    except (FileNotFoundError, FileExistsError, ValueError, TmuxError) as exc:
+        print(f"{Style.red('Error:')} {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

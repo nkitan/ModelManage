@@ -1,0 +1,411 @@
+"""Download script (`dw<X>.sh`) discovery and generation."""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+from .manifest import DownloadEntry, ParsedManifest, parse_manifest_file
+
+DW_FILE_RE = re.compile(r"^dw(\d+)\.sh$")
+
+
+@dataclass(frozen=True)
+class DwFileInfo:
+    """Metadata about a `dw*.sh` download script."""
+
+    name: str
+    number: int | None
+    path: Path
+    size: int
+    mtime: float
+
+
+@dataclass(frozen=True)
+class GeneratedScript:
+    """Result of generating a `dw<X>.sh` file."""
+
+    output_path: Path | None
+    script_number: int | None
+    session_name: str
+    manifest: ParsedManifest
+    content: str
+
+
+def shell_quote(value: str) -> str:
+    return shlex.quote(value)
+
+
+def list_dw_files(dws_dir: Path) -> list[DwFileInfo]:
+    """List `dw*.sh` files in `dws_dir`, sorted with numbered scripts in numeric order."""
+    if not dws_dir.is_dir():
+        return []
+    results: list[DwFileInfo] = []
+    for entry in dws_dir.iterdir():
+        if not entry.is_file() or not entry.name.endswith(".sh"):
+            continue
+        if not entry.name.startswith("dw"):
+            continue
+        match = DW_FILE_RE.match(entry.name)
+        num = int(match.group(1)) if match else None
+        st = entry.stat()
+        results.append(
+            DwFileInfo(
+                name=entry.name,
+                number=num,
+                path=entry,
+                size=st.st_size,
+                mtime=st.st_mtime,
+            )
+        )
+    results.sort(key=lambda item: (item.number is None, item.number or 0, item.name))
+    return results
+
+
+def next_dw_number(*search_dirs: Path) -> int:
+    """Determine the next `dw<X>.sh` number by scanning one or more directories."""
+    max_num = 0
+    seen: set[Path] = set()
+    for directory in search_dirs:
+        if not directory or not directory.is_dir():
+            continue
+        resolved = directory.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        for entry in resolved.iterdir():
+            if not entry.is_file():
+                continue
+            match = DW_FILE_RE.match(entry.name)
+            if match:
+                max_num = max(max_num, int(match.group(1)))
+    return max_num + 1
+
+
+def resolve_dw_file(dws_dir: Path, ref: str | None = None, root_dir: Path | None = None) -> Path:
+    """Resolve a `dw` script reference (None -> latest numbered, 'dw23.sh', '23', or path)."""
+    if ref is None:
+        numbered = [f for f in list_dw_files(dws_dir) if f.number is not None]
+        if not numbered:
+            raise FileNotFoundError(f"No numbered dw<N>.sh files found in {dws_dir}")
+        return numbered[-1].path
+
+    candidate = Path(ref).expanduser()
+    if candidate.is_file():
+        return candidate.resolve()
+
+    for base in [dws_dir, root_dir]:
+        if base is None:
+            continue
+        for name in (ref, f"{ref}.sh", f"dw{ref}.sh"):
+            path = base / name
+            if path.is_file():
+                return path.resolve()
+
+    raise FileNotFoundError(f"Download script not found: {ref} (checked {dws_dir})")
+
+
+def _render_dataset_path(rel_path: str | None) -> str:
+    cleaned = (rel_path or "").strip("/")
+    if not cleaned or cleaned == ".":
+        return '"$DATASETS_ROOT"'
+    return f'"$DATASETS_ROOT"/{shell_quote(cleaned)}'
+
+
+def _render_entry_commands(entry: DownloadEntry) -> list[str]:
+    lines: list[str] = []
+    is_dataset = entry.storage == "datasets"
+    repo_type_prefix = "--repo-type dataset " if entry.repo_type == "dataset" else ""
+
+    if is_dataset:
+        base_expr = _render_dataset_path(entry.base_dir)
+        target_expr = _render_dataset_path(entry.target_dir)
+    else:
+        base_expr = shell_quote(f"./{entry.base_dir}")
+        target_expr = shell_quote(entry.target_dir or "")
+
+    if entry.kind == "git":
+        lines.append(f"mkdir -p {base_expr}")
+        lines.append(f"git clone {shell_quote(entry.url or '')} {target_expr}")
+    elif entry.kind in ("direct_url", "hf_file"):
+        lines.append(
+            "aria2_download "
+            f"{shell_quote(entry.url or '')} "
+            f"{target_expr} "
+            f"{shell_quote(entry.filename or '')}"
+        )
+    elif entry.kind == "hf_repo":
+        lines.append(f"mkdir -p {target_expr}")
+        lines.append(
+            f"hf download {repo_type_prefix}{shell_quote(entry.repo_id or '')} "
+            f"--local-dir {target_expr}"
+        )
+    elif entry.kind == "hf_dir":
+        lines.append(f"mkdir -p {target_expr}")
+        lines.append(
+            f"hf download {repo_type_prefix}{shell_quote(entry.repo_id or '')} "
+            f"--include {shell_quote((entry.subpath or '') + '/*')} "
+            f"--local-dir {target_expr}"
+        )
+    return lines
+
+
+def render_dw_script(
+    manifest: ParsedManifest,
+    *,
+    models_root: Path | str = "/mnt/modelsext/models",
+    datasets_root: Path | str | None = None,
+    session_name: str = "hf_downloads",
+) -> str:
+    """Render a complete bash download script from a parsed manifest."""
+    quoted_session = shell_quote(session_name)
+    models_root_path = Path(models_root)
+    quoted_root = shell_quote(str(models_root_path))
+    default_sibling_datasets = models_root_path.parent / "datasets"
+    datasets_root_path = (
+        Path(datasets_root) if datasets_root is not None else default_sibling_datasets
+    )
+    has_dataset_entries = any(e.storage == "datasets" for e in manifest.entries)
+    source_comment = (
+        f"# Generated by modelmanage from {manifest.source_path.name}"
+        if manifest.source_path
+        else "# Generated by modelmanage"
+    )
+
+    path_lines: list[str] = [
+        f"DEFAULT_MODELS_ROOT={quoted_root}",
+        'MODELS_ROOT="${MODELS_ROOT:-$DEFAULT_MODELS_ROOT}"',
+    ]
+    if datasets_root_path == default_sibling_datasets:
+        path_lines.append('DATASETS_ROOT="${DATASETS_ROOT:-$(dirname "$MODELS_ROOT")/datasets}"')
+    else:
+        path_lines.append(f"DEFAULT_DATASETS_ROOT={shell_quote(str(datasets_root_path))}")
+        path_lines.append('DATASETS_ROOT="${DATASETS_ROOT:-$DEFAULT_DATASETS_ROOT}"')
+    path_lines.append('mkdir -p "$MODELS_ROOT"')
+    if has_dataset_entries:
+        path_lines.append('mkdir -p "$DATASETS_ROOT"')
+    path_lines.append('cd "$MODELS_ROOT" || exit 1')
+
+    out: list[str] = [
+        "#!/usr/bin/env bash",
+        source_comment,
+        "",
+        "set -u",
+        "set -o pipefail",
+        "",
+        "# ==========================================",
+        "# TMUX ENFORCEMENT",
+        "# ==========================================",
+        f"SESSION_NAME={quoted_session}",
+        'if [ -z "${TMUX:-}" ]; then',
+        '    echo "Not running in tmux. Starting a background tmux session named \'$SESSION_NAME\'..."',
+        '    SCRIPT_PATH="$(realpath "$0")"',
+        "",
+        '    if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then',
+        '        echo "tmux session $SESSION_NAME already exists."',
+        '        echo "Attach with: tmux attach -t $SESSION_NAME"',
+        "        exit 1",
+        "    fi",
+        "",
+        '    tmux new-session -d -s "$SESSION_NAME" "bash \\"$SCRIPT_PATH\\""',
+        "",
+        '    echo "Downloads have started in the background."',
+        '    echo "To view progress, run: tmux attach -t $SESSION_NAME"',
+        "    exit 0",
+        "fi",
+        "",
+        "# ==========================================",
+        "# PATHS",
+        "# ==========================================",
+        *path_lines,
+        "",
+        "# ==========================================",
+        "# HUGGING FACE AUTH",
+        "# ==========================================",
+        "",
+        "# Priority:",
+        "#   1. HF_TOKEN",
+        "#   2. HUGGING_FACE_HUB_TOKEN",
+        "#   3. HF_TOKEN_PATH",
+        "#   4. $HF_HOME/token",
+        "#   5. ~/.cache/huggingface/token",
+        "",
+        'HF_TOKEN_VALUE="${HF_TOKEN:-}"',
+        "",
+        'if [ -z "$HF_TOKEN_VALUE" ]; then',
+        '    HF_TOKEN_VALUE="${HUGGING_FACE_HUB_TOKEN:-}"',
+        "fi",
+        "",
+        'if [ -z "$HF_TOKEN_VALUE" ]; then',
+        '    if [ -n "${HF_TOKEN_PATH:-}" ] && [ -f "$HF_TOKEN_PATH" ]; then',
+        '        HF_TOKEN_VALUE="$(tr -d \'\\r\\n\' < "$HF_TOKEN_PATH")"',
+        "    fi",
+        "fi",
+        "",
+        'if [ -z "$HF_TOKEN_VALUE" ]; then',
+        '    HF_HOME_DIR="${HF_HOME:-$HOME/.cache/huggingface}"',
+        '    if [ -f "$HF_HOME_DIR/token" ]; then',
+        '        HF_TOKEN_VALUE="$(tr -d \'\\r\\n\' < "$HF_HOME_DIR/token")"',
+        "    fi",
+        "fi",
+        "",
+        "HF_AUTH_ARGS=()",
+        'if [ -n "$HF_TOKEN_VALUE" ]; then',
+        '    HF_AUTH_ARGS=(--header="Authorization: Bearer ${HF_TOKEN_VALUE}")',
+        "fi",
+        "",
+        "# ==========================================",
+        "# ARIA2 DOWNLOAD FUNCTION",
+        "# ==========================================",
+        "",
+        "aria2_download() {",
+        '    local url="$1"',
+        '    local output_dir="$2"',
+        '    local output_name="$3"',
+        "",
+        '    mkdir -p "$output_dir"',
+        "",
+        "    local auth_args=()",
+        '    case "$url" in',
+        "        https://huggingface.co/*)",
+        '            if [ "${#HF_AUTH_ARGS[@]}" -gt 0 ]; then',
+        '                auth_args=("${HF_AUTH_ARGS[@]}")',
+        "            fi",
+        "            ;;",
+        "    esac",
+        "",
+        "    echo",
+        '    echo "=================================================="',
+        '    echo "Downloading: $output_name"',
+        '    echo "Destination: $output_dir"',
+        '    echo "=================================================="',
+        "",
+        "    aria2c \\",
+        "        --continue=true \\",
+        "        --max-connection-per-server=16 \\",
+        "        --split=16 \\",
+        "        --min-split-size=16M \\",
+        "        --file-allocation=none \\",
+        "        --auto-file-renaming=false \\",
+        "        --allow-overwrite=false \\",
+        "        --max-tries=0 \\",
+        "        --retry-wait=5 \\",
+        "        --connect-timeout=30 \\",
+        "        --timeout=60 \\",
+        "        --summary-interval=5 \\",
+        "        --console-log-level=notice \\",
+        '        "${auth_args[@]}" \\',
+        '        --dir="$output_dir" \\',
+        '        --out="$output_name" \\',
+        '        "$url"',
+        "",
+        "    local rc=$?",
+        "",
+        "    if [ $rc -ne 0 ]; then",
+        '        echo "ERROR: aria2c failed for $output_name (exit $rc)" >&2',
+        "        return $rc",
+        "    fi",
+        "}",
+        "",
+        "# ==========================================",
+        "# DOWNLOAD COMMANDS",
+        "# ==========================================",
+        "",
+    ]
+
+    for warning in manifest.warnings:
+        out.append(f"# WARNING (line {warning.line_number}): {warning.message}")
+    if manifest.warnings:
+        out.append("")
+
+    for entry in manifest.entries:
+        out.extend(_render_entry_commands(entry))
+        out.append("")
+
+    out.extend(
+        [
+            "# ==========================================",
+            "# COMPLETE",
+            "# ==========================================",
+            "echo",
+            'echo "All download commands have completed."',
+            'echo "Keeping tmux window open for 10 seconds..."',
+            "sleep 10",
+            "",
+            "# umount /dev/sda1",
+            "# sleep 10",
+            "# shutdown now",
+            "",
+        ]
+    )
+    return "\n".join(out)
+
+
+def generate_dw_file(
+    input_path: Path,
+    *,
+    dws_dir: Path,
+    models_root: Path,
+    datasets_root: Path | None = None,
+    output_path: Path | None = None,
+    output_dir: Path | None = None,
+    number: int | None = None,
+    session_name: str | None = None,
+    force: bool = False,
+    stdout_only: bool = False,
+) -> GeneratedScript:
+    """Parse `input_path` and generate a `dw<X>.sh` script."""
+    manifest = parse_manifest_file(input_path)
+
+    script_num: int | None = number
+    resolved_output: Path | None = None
+
+    if not stdout_only:
+        if output_path is not None:
+            resolved_output = output_path.expanduser().resolve()
+            match = DW_FILE_RE.match(resolved_output.name)
+            if match and script_num is None:
+                script_num = int(match.group(1))
+        else:
+            target_dir = (output_dir or dws_dir).expanduser().resolve()
+            target_dir.mkdir(parents=True, exist_ok=True)
+            if script_num is None:
+                script_num = next_dw_number(dws_dir, target_dir)
+            if script_num <= 0:
+                raise ValueError(f"dw script number must be positive, got {script_num}")
+            resolved_output = target_dir / f"dw{script_num}.sh"
+
+        if resolved_output.exists() and not force:
+            raise FileExistsError(
+                f"{resolved_output} already exists (pass --force to overwrite)"
+            )
+
+    if session_name is None:
+        effective_session = f"dw{script_num}" if script_num is not None else "hf_downloads"
+    else:
+        effective_session = session_name
+
+    content = render_dw_script(
+        manifest,
+        models_root=models_root,
+        datasets_root=datasets_root,
+        session_name=effective_session,
+    )
+
+    if resolved_output is not None:
+        resolved_output.parent.mkdir(parents=True, exist_ok=True)
+        resolved_output.write_text(content, encoding="utf-8")
+        mode = resolved_output.stat().st_mode
+        os.chmod(resolved_output, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    return GeneratedScript(
+        output_path=resolved_output,
+        script_number=script_num,
+        session_name=effective_session,
+        manifest=manifest,
+        content=content,
+    )
