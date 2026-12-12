@@ -78,22 +78,23 @@ You can override these via CLI flags, environment variables, or an `mm.conf` con
 
 ### Config File (`mm.conf`)
 
-Relative paths inside `mm.conf` are resolved relative to the directory containing that `mm.conf` file, making `../mm.conf` on an external drive portable across mount points:
+Relative paths inside `mm.conf` are resolved relative to the directory containing that `mm.conf` file (not the `mm` binary or CWD), making `../mm.conf` on an external drive portable across mount points. Values can also reference previously defined keys or `{config_dir}` using `{var}` templates:
 
 ```ini
 # ~/.config/mm/mm.conf (priority 1) or ../mm.conf (priority 2)
-root = ./models
-datasets_dir = ./datasets
-dws_dir = ./models/dws
-ts_dir = ./models/dws/ts
-all_dir = ./models/all
+root = ../..
+models_dir = {root}/models
+datasets_dir = {root}/datasets
+dws_dir = {models_dir}/dws
+ts_dir = {dws_dir}/ts
+all_dir = {models_dir}/all
 
 # Optional per-category model download path overrides:
 [categories]
-video = /mnt/nvme/video-models
+video = {models_dir}/video
 ```
 
-Supported aliases: `root` (`models_root`, `models_dir`), `datasets_dir` (`datasets_root`, `datasets`), `dws_dir` (`dws`), `ts_dir` (`ts`), `all_dir` (`all`).
+Supported aliases: `root` (`models_root`, `models_dir`), `datasets_dir` (`datasets_root`, `datasets`), `dws_dir` (`dws`), `ts_dir` (`ts`), `all_dir` (`all`). Built-in template variable: `{config_dir}` (the directory containing that `mm.conf`).
 
 ```bash
 export MODELMANAGE_ROOT=/mnt/modelsext/models

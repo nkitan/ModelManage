@@ -25,17 +25,21 @@ class ConfigFileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp) / "home"
             fake_cwd = Path(tmp) / "mount" / "models"
+            fake_exe = Path(tmp) / "mount" / "model-tools" / "ModelManage" / "dist" / "mm"
             fake_home.mkdir()
             fake_cwd.mkdir(parents=True)
+            fake_exe.parent.mkdir(parents=True)
+            fake_exe.write_text("", encoding="utf-8")
 
             with mock.patch("pathlib.Path.home", return_value=fake_home):
-                paths = default_config_paths(cwd=fake_cwd)
+                paths = default_config_paths(cwd=fake_cwd, executable_path=fake_exe)
 
             self.assertEqual(
                 paths,
                 [
                     fake_home / ".config" / "mm" / "mm.conf",
                     (Path(tmp) / "mount" / "mm.conf").resolve(),
+                    (Path(tmp) / "mount" / "model-tools" / "ModelManage" / "mm.conf").resolve(),
                 ],
             )
 
@@ -188,6 +192,56 @@ class ConfigFileTests(unittest.TestCase):
                 rc = main(["--config", str(conf), "stats"])
             self.assertEqual(rc, 0)
             self.assertIn(str(conf.resolve()), buf.getvalue())
+
+    def test_templates_and_relative_to_config_file_not_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / "ext_mount"
+            repo = mount / "model-tools" / "ModelManage"
+            dist_dir = repo / "dist"
+            dist_dir.mkdir(parents=True)
+
+            # Config file sits in repo root (../mm.conf relative to dist/mm)
+            conf = repo / "mm.conf"
+            conf.write_text(
+                "root = ../..\n"
+                "models_dir = {root}/models\n"
+                "datasets_dir = {root}/datasets\n"
+                "dws_dir = {models_dir}/dws\n"
+                "ts_dir = {dws_dir}/ts\n"
+                "all_dir = {models_dir}/all\n"
+                "\n"
+                "[categories]\n"
+                "video = {models_dir}/video\n"
+                "local_tool = {config_dir}/dws\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                for var in (
+                    "MODELMANAGE_ROOT",
+                    "MODELMANAGE_DWS_DIR",
+                    "MODELMANAGE_TS_DIR",
+                    "MODELMANAGE_ALL_DIR",
+                    "MODELMANAGE_DATASETS_DIR",
+                ):
+                    os.environ.pop(var, None)
+
+                cfg = WorkspaceConfig.resolve(config_file=conf)
+
+            # All paths resolve relative to `conf` (repo/), not dist/mm or CWD
+            self.assertEqual(cfg.root, (mount / "models").resolve())
+            self.assertEqual(cfg.datasets_dir, (mount / "datasets").resolve())
+            self.assertEqual(cfg.dws_dir, (mount / "models" / "dws").resolve())
+            self.assertEqual(cfg.ts_dir, (mount / "models" / "dws" / "ts").resolve())
+            self.assertEqual(cfg.all_dir, (mount / "models" / "all").resolve())
+            self.assertEqual(cfg.category_dirs["video"], (mount / "models" / "video").resolve())
+            self.assertEqual(cfg.category_dirs["local_tool"], (repo / "dws").resolve())
+
+            # Unknown template variable raises ValueError
+            bad_tpl = repo / "bad_tpl.conf"
+            bad_tpl.write_text("dws_dir = {nonexistent}/dws\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_config_file(bad_tpl)
 
 
 if __name__ == "__main__":
