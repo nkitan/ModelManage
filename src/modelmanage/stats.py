@@ -28,6 +28,7 @@ class WorkspaceStats:
     dataset_exists: bool = False
     dataset_files: int = 0
     dataset_bytes: int = 0
+    config_files: tuple[Path, ...] = ()
     categories: list[CategoryStats] = field(default_factory=list)
     total_bytes: int = 0
     total_ggufs: int = 0
@@ -42,7 +43,11 @@ class WorkspaceStats:
 
 def collect_stats(config: WorkspaceConfig) -> WorkspaceStats:
     """Gather disk usage, model counts, link health, and script counts."""
-    stats = WorkspaceStats(root=config.root, datasets_dir=config.datasets_dir)
+    stats = WorkspaceStats(
+        root=config.root,
+        datasets_dir=config.datasets_dir,
+        config_files=config.config_files,
+    )
 
     if config.root.is_dir():
         for entry in sorted(config.root.iterdir()):

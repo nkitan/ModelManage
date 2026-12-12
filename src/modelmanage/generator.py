@@ -116,7 +116,46 @@ def _render_dataset_path(rel_path: str | None) -> str:
     return f'"$DATASETS_ROOT"/{shell_quote(cleaned)}'
 
 
-def _render_entry_commands(entry: DownloadEntry) -> list[str]:
+def _resolve_category_override(
+    entry: DownloadEntry,
+    category_dirs: dict[str, Path] | None,
+) -> tuple[Path, Path] | None:
+    """Return `(base_path, target_path)` if `entry.category` is overridden in `category_dirs`."""
+    if not category_dirs or entry.storage != "models":
+        return None
+
+    cat = entry.category.strip().strip("/")
+    mapped_root: Path | None = None
+    extra_parts: list[str] = []
+
+    if cat in category_dirs:
+        mapped_root = category_dirs[cat]
+    elif "/" in cat:
+        top, rest = cat.split("/", 1)
+        if top in category_dirs:
+            mapped_root = category_dirs[top]
+            extra_parts.extend(p for p in rest.split("/") if p)
+
+    if mapped_root is None:
+        return None
+
+    if entry.subfolder:
+        extra_parts.append(entry.subfolder)
+
+    base_path = mapped_root.joinpath(*extra_parts) if extra_parts else mapped_root
+    if entry.kind in ("direct_url", "hf_file"):
+        target_path = base_path
+    else:
+        leaf = (entry.target_dir or "").rstrip("/").rsplit("/", 1)[-1]
+        target_path = base_path / leaf if leaf else base_path
+    return base_path, target_path
+
+
+def _render_entry_commands(
+    entry: DownloadEntry,
+    *,
+    category_dirs: dict[str, Path] | None = None,
+) -> list[str]:
     lines: list[str] = []
     is_dataset = entry.storage == "datasets"
     repo_type_prefix = "--repo-type dataset " if entry.repo_type == "dataset" else ""
@@ -124,6 +163,10 @@ def _render_entry_commands(entry: DownloadEntry) -> list[str]:
     if is_dataset:
         base_expr = _render_dataset_path(entry.base_dir)
         target_expr = _render_dataset_path(entry.target_dir)
+    elif (override := _resolve_category_override(entry, category_dirs)) is not None:
+        base_path, target_path = override
+        base_expr = shell_quote(str(base_path))
+        target_expr = shell_quote(str(target_path))
     else:
         base_expr = shell_quote(f"./{entry.base_dir}")
         target_expr = shell_quote(entry.target_dir or "")
@@ -159,6 +202,7 @@ def render_dw_script(
     *,
     models_root: Path | str = "/mnt/modelsext/models",
     datasets_root: Path | str | None = None,
+    category_dirs: dict[str, Path] | None = None,
     session_name: str = "hf_downloads",
 ) -> str:
     """Render a complete bash download script from a parsed manifest."""
@@ -323,7 +367,7 @@ def render_dw_script(
         out.append("")
 
     for entry in manifest.entries:
-        out.extend(_render_entry_commands(entry))
+        out.extend(_render_entry_commands(entry, category_dirs=category_dirs))
         out.append("")
 
     out.extend(
@@ -351,6 +395,7 @@ def generate_dw_file(
     dws_dir: Path,
     models_root: Path,
     datasets_root: Path | None = None,
+    category_dirs: dict[str, Path] | None = None,
     output_path: Path | None = None,
     output_dir: Path | None = None,
     number: int | None = None,
@@ -393,6 +438,7 @@ def generate_dw_file(
         manifest,
         models_root=models_root,
         datasets_root=datasets_root,
+        category_dirs=category_dirs,
         session_name=effective_session,
     )
 
