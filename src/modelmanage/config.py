@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,25 +24,66 @@ _PATH_KEY_ALIASES: dict[str, str] = {
 }
 
 _GENERAL_SECTIONS = {"", "default", "paths", "modelmanage", "mm"}
+_TEMPLATE_VAR_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_-]*)\}")
 
 
-def default_config_paths(cwd: Path | None = None) -> list[Path]:
+def _resolve_executable_path(executable_path: Path | None = None) -> Path | None:
+    if executable_path is not None:
+        return executable_path.expanduser().resolve()
+    argv0 = sys.argv[0] if sys.argv else ""
+    if not argv0 or argv0 in {"-c", "-m"}:
+        return None
+    candidate = Path(argv0).expanduser()
+    if candidate.is_file():
+        return candidate.resolve()
+    return None
+
+
+def default_config_paths(
+    cwd: Path | None = None,
+    *,
+    executable_path: Path | None = None,
+) -> list[Path]:
     """Return default config file locations in priority order (highest first).
 
     Priority 1: ``~/.config/mm/mm.conf``
-    Priority 2: ``../mm.conf`` (relative to ``cwd`` or current working directory)
+    Priority 2: ``../mm.conf`` (relative to ``cwd``, and relative to the ``mm`` binary)
     """
     base_cwd = (cwd or Path.cwd()).expanduser().resolve()
-    return [
+    paths: list[Path] = [
         Path.home() / ".config" / "mm" / "mm.conf",
         base_cwd.parent / "mm.conf",
     ]
+    exe = _resolve_executable_path(executable_path)
+    if exe is not None:
+        exe_parent_conf = exe.parent.parent / "mm.conf"
+        if exe_parent_conf not in paths:
+            paths.append(exe_parent_conf)
+    return paths
 
 
 def _unquote(value: str) -> str:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
         return value[1:-1]
     return value
+
+
+def _expand_templates(
+    value: str,
+    variables: dict[str, str],
+    source: Path,
+    line_no: int,
+) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        raw_name = match.group(1)
+        norm = raw_name.lower().replace("-", "_")
+        if norm not in variables:
+            raise ValueError(
+                f"Unknown template variable '{{{raw_name}}}' in {source}:{line_no}"
+            )
+        return variables[norm]
+
+    return _TEMPLATE_VAR_RE.sub(_replace, value)
 
 
 def _resolve_conf_path(raw_value: str, base_dir: Path) -> Path:
@@ -57,10 +100,19 @@ class ParsedConfigFile:
     source: Path
     paths: dict[str, Path] = field(default_factory=dict)
     category_dirs: dict[str, Path] = field(default_factory=dict)
+    variables: dict[str, str] = field(default_factory=dict)
 
 
-def parse_config_file(path: Path) -> ParsedConfigFile:
-    """Parse an ``mm.conf`` file into resolved workspace and category paths."""
+def parse_config_file(
+    path: Path,
+    *,
+    initial_vars: dict[str, str] | None = None,
+) -> ParsedConfigFile:
+    """Parse an ``mm.conf`` file into resolved workspace and category paths.
+
+    Relative paths are resolved relative to the directory containing ``path``.
+    Values may reference previously defined keys or ``{config_dir}`` via ``{var}``.
+    """
     resolved_file = path.expanduser().resolve()
     if resolved_file.is_dir():
         raise ValueError(f"Config path is a directory, expected a file: {resolved_file}")
@@ -72,6 +124,8 @@ def parse_config_file(path: Path) -> ParsedConfigFile:
     base_dir = resolved_file.parent
     paths: dict[str, Path] = {}
     category_dirs: dict[str, Path] = {}
+    variables: dict[str, str] = dict(initial_vars or {})
+    variables["config_dir"] = str(base_dir)
     section = ""
 
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
@@ -96,11 +150,13 @@ def parse_config_file(path: Path) -> ParsedConfigFile:
         if not val:
             continue
 
+        expanded_val = _expand_templates(val, variables, resolved_file, line_no)
+
         if section == "categories":
             cat_name = key.strip().strip("/")
             if not cat_name:
                 raise ValueError(f"Empty category name in {resolved_file}:{line_no}")
-            category_dirs[cat_name] = _resolve_conf_path(val, base_dir)
+            category_dirs[cat_name] = _resolve_conf_path(expanded_val, base_dir)
             continue
 
         if section not in _GENERAL_SECTIONS:
@@ -108,15 +164,21 @@ def parse_config_file(path: Path) -> ParsedConfigFile:
                 f"Unknown config section '[{section}]' in {resolved_file}:{line_no}"
             )
 
-        canonical = _PATH_KEY_ALIASES.get(key.lower().replace("-", "_"))
+        norm_key = key.lower().replace("-", "_")
+        canonical = _PATH_KEY_ALIASES.get(norm_key)
         if canonical is None:
             raise ValueError(f"Unknown config key '{key}' in {resolved_file}:{line_no}")
-        paths[canonical] = _resolve_conf_path(val, base_dir)
+        resolved_val = _resolve_conf_path(expanded_val, base_dir)
+        paths[canonical] = resolved_val
+        variables[norm_key] = str(resolved_val)
+        if canonical not in variables:
+            variables[canonical] = str(resolved_val)
 
     return ParsedConfigFile(
         source=resolved_file,
         paths=paths,
         category_dirs=category_dirs,
+        variables=variables,
     )
 
 
@@ -129,6 +191,7 @@ def load_config_files(
     candidates = config_paths if config_paths is not None else default_config_paths(cwd=cwd)
     merged_paths: dict[str, Path] = {}
     merged_categories: dict[str, Path] = {}
+    merged_vars: dict[str, str] = {}
     loaded_sources: list[Path] = []
     seen: set[Path] = set()
 
@@ -144,9 +207,10 @@ def load_config_files(
     for conf_path in reversed(ordered):
         if not conf_path.exists():
             continue
-        parsed = parse_config_file(conf_path)
+        parsed = parse_config_file(conf_path, initial_vars=merged_vars)
         merged_paths.update(parsed.paths)
         merged_categories.update(parsed.category_dirs)
+        merged_vars.update(parsed.variables)
         loaded_sources.append(parsed.source)
 
     loaded_sources.reverse()
