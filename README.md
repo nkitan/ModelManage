@@ -37,7 +37,20 @@ Or with `uv`:
 uv tool install -e /mnt/modelsext/models/ModelManage
 ```
 
-Once installed, both `modelmanage` and the short alias `mm` are available on your `PATH`. You can also invoke it without installing via:
+Once installed, both `modelmanage` and the short alias `mm` are available on your `PATH`.
+
+### Standalone Single-File Executable (No `pip` Required)
+
+Build a portable single-file Python `zipapp` executable (`dist/mm`) using only the Python standard library:
+
+```bash
+python3 scripts/build_zipapp.py
+./dist/mm --help
+```
+
+You can run `dist/mm` directly from the external drive, copy it anywhere, or symlink it into `~/.local/bin/mm` (`ln -sf /path/to/ModelManage/dist/mm ~/.local/bin/mm`). Pass `-o /path/to/output` to choose a custom destination.
+
+You can also invoke it without installing or building via:
 
 ```bash
 PYTHONPATH=src python3 -m modelmanage --help
@@ -52,7 +65,35 @@ By default, `modelmanage` uses the current working directory as the models root 
 - `<root>/all/` for flattened model symlinks (`--all-dir`)
 - `<root>/../datasets/` (sibling `datasets/` directory on the same mount) for datasets (`--datasets-dir`)
 
-You can override these via CLI flags or environment variables:
+You can override these via CLI flags, environment variables, or an `mm.conf` config file.
+
+### Precedence Order (Highest to Lowest)
+
+1. CLI flags (`--root`, `--datasets-dir`, `--dws-dir`, `--ts-dir`, `--all-dir`, `--config`)
+2. Environment variables (`MODELMANAGE_ROOT`, `MODELMANAGE_DATASETS_DIR`, `MODELMANAGE_DWS_DIR`, `MODELMANAGE_TS_DIR`, `MODELMANAGE_ALL_DIR`)
+3. Config files:
+   - Priority 1: `~/.config/mm/mm.conf`
+   - Priority 2: `../mm.conf` (relative to the current working directory)
+4. Defaults derived from the current working directory
+
+### Config File (`mm.conf`)
+
+Relative paths inside `mm.conf` are resolved relative to the directory containing that `mm.conf` file, making `../mm.conf` on an external drive portable across mount points:
+
+```ini
+# ~/.config/mm/mm.conf (priority 1) or ../mm.conf (priority 2)
+root = ./models
+datasets_dir = ./datasets
+dws_dir = ./models/dws
+ts_dir = ./models/dws/ts
+all_dir = ./models/all
+
+# Optional per-category model download path overrides:
+[categories]
+video = /mnt/nvme/video-models
+```
+
+Supported aliases: `root` (`models_root`, `models_dir`), `datasets_dir` (`datasets_root`, `datasets`), `dws_dir` (`dws`), `ts_dir` (`ts`), `all_dir` (`all`).
 
 ```bash
 export MODELMANAGE_ROOT=/mnt/modelsext/models
@@ -183,6 +224,8 @@ ModelManage/
 ├── pyproject.toml              # Package metadata and CLI entry points (`modelmanage`, `mm`)
 ├── README.md
 ├── LICENSE
+├── scripts/
+│   └── build_zipapp.py         # Zero-dependency stdlib zipapp builder (`dist/mm`)
 ├── src/modelmanage/
 │   ├── cli.py                  # Command-line interface & subcommand wiring
 │   ├── config.py               # Workspace path resolution

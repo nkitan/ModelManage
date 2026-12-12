@@ -1,0 +1,194 @@
+"""Tests for mm.conf loading, priority order, and path resolution."""
+
+from __future__ import annotations
+
+import io
+import os
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from modelmanage.cli import main
+from modelmanage.config import (
+    WorkspaceConfig,
+    default_config_paths,
+    parse_config_file,
+)
+from modelmanage.generator import generate_dw_file
+
+
+class ConfigFileTests(unittest.TestCase):
+    def test_default_config_paths_priority_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "mount" / "models"
+            fake_home.mkdir()
+            fake_cwd.mkdir(parents=True)
+
+            with mock.patch("pathlib.Path.home", return_value=fake_home):
+                paths = default_config_paths(cwd=fake_cwd)
+
+            self.assertEqual(
+                paths,
+                [
+                    fake_home / ".config" / "mm" / "mm.conf",
+                    (Path(tmp) / "mount" / "mm.conf").resolve(),
+                ],
+            )
+
+    def test_priority_layering_and_relative_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / "ext_drive"
+            mount.mkdir()
+            # Priority 2: ../mm.conf on external drive with portable relative paths
+            p2_conf = mount / "mm.conf"
+            p2_conf.write_text(
+                "# Portable drive config\n"
+                "root = ./models\n"
+                "datasets_dir = ./datasets\n"
+                "dws_dir = ./scripts/dws\n"
+                "ts_dir = ./scripts/dws/ts\n"
+                "all_dir = ./models/all\n"
+                "\n"
+                "[categories]\n"
+                "video = ./fast/video\n"
+                "image = ./models/image\n",
+                encoding="utf-8",
+            )
+
+            # Priority 1: ~/.config/mm/mm.conf overrides root and video category only
+            p1_dir = Path(tmp) / "home" / ".config" / "mm"
+            p1_dir.mkdir(parents=True)
+            p1_conf = p1_dir / "mm.conf"
+            custom_root = Path(tmp) / "override_models"
+            custom_video = Path(tmp) / "nvme_video"
+            p1_conf.write_text(
+                f"models_root = '{custom_root}'\n"
+                "\n"
+                "[categories]\n"
+                f'video = "{custom_video}"\n',
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                for var in (
+                    "MODELMANAGE_ROOT",
+                    "MODELMANAGE_DWS_DIR",
+                    "MODELMANAGE_TS_DIR",
+                    "MODELMANAGE_ALL_DIR",
+                    "MODELMANAGE_DATASETS_DIR",
+                ):
+                    os.environ.pop(var, None)
+
+                cfg = WorkspaceConfig.resolve(config_paths=[p1_conf, p2_conf])
+
+            self.assertEqual(cfg.root, custom_root.resolve())
+            self.assertEqual(cfg.datasets_dir, (mount / "datasets").resolve())
+            self.assertEqual(cfg.dws_dir, (mount / "scripts" / "dws").resolve())
+            self.assertEqual(cfg.ts_dir, (mount / "scripts" / "dws" / "ts").resolve())
+            self.assertEqual(cfg.all_dir, (mount / "models" / "all").resolve())
+            self.assertEqual(cfg.category_dirs["video"], custom_video.resolve())
+            self.assertEqual(cfg.category_dirs["image"], (mount / "models" / "image").resolve())
+            self.assertEqual(cfg.config_files, (p1_conf.resolve(), p2_conf.resolve()))
+
+    def test_precedence_cli_over_env_over_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "mm.conf"
+            conf_dws = Path(tmp) / "conf_dws"
+            env_dws = Path(tmp) / "env_dws"
+            cli_dws = Path(tmp) / "cli_dws"
+            conf.write_text(f"dws_dir = {conf_dws}\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"MODELMANAGE_DWS_DIR": str(env_dws)}):
+                cfg_env = WorkspaceConfig.resolve(config_paths=[conf])
+                self.assertEqual(cfg_env.dws_dir, env_dws.resolve())
+
+                cfg_cli = WorkspaceConfig.resolve(dws_dir=cli_dws, config_paths=[conf])
+                self.assertEqual(cfg_cli.dws_dir, cli_dws.resolve())
+
+    def test_invalid_config_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_syntax = Path(tmp) / "bad_syntax.conf"
+            bad_syntax.write_text("not_a_key_value_line\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_config_file(bad_syntax)
+
+            unknown_key = Path(tmp) / "unknown_key.conf"
+            unknown_key.write_text("dws_dri = /tmp/dws\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_config_file(unknown_key)
+
+            unknown_section = Path(tmp) / "unknown_sec.conf"
+            unknown_section.write_text("[other]\nfoo = bar\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_config_file(unknown_section)
+
+            with self.assertRaises(ValueError):
+                parse_config_file(Path(tmp))
+
+            with self.assertRaises(FileNotFoundError):
+                WorkspaceConfig.resolve(config_file=Path(tmp) / "missing.conf")
+
+    def test_category_dirs_override_in_generated_script_and_cli_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / "drive"
+            models = mount / "models"
+            dws = mount / "custom_dws"
+            ts = dws / "ts"
+            ts.mkdir(parents=True)
+            fast_video = Path(tmp) / "nvme storage" / "video"
+
+            conf = mount / "mm.conf"
+            conf.write_text(
+                f"root = {models}\n"
+                f"dws_dir = {dws}\n"
+                f"ts_dir = {ts}\n"
+                "\n"
+                "[categories]\n"
+                f"video = {fast_video}\n",
+                encoding="utf-8",
+            )
+
+            t1 = ts / "t1"
+            t1.write_text(
+                "video:\n"
+                "-Wan\n"
+                "org/VideoModel\n"
+                "org/VideoModel/model-Q8_0.gguf\n",
+                encoding="utf-8",
+            )
+
+            cfg = WorkspaceConfig.resolve(config_file=conf)
+            gen = generate_dw_file(
+                t1,
+                dws_dir=cfg.dws_dir,
+                models_root=cfg.root,
+                datasets_root=cfg.datasets_dir,
+                category_dirs=cfg.category_dirs,
+            )
+            assert gen.output_path is not None
+            text = gen.output_path.read_text(encoding="utf-8")
+            self.assertIn(f"'{fast_video.resolve()}/Wan/videomodel'", text)
+            self.assertIn(f"'{fast_video.resolve()}/Wan'", text)
+
+            check = subprocess.run(
+                ["bash", "-n", str(gen.output_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(check.returncode, 0, msg=check.stderr)
+
+            # Verify CLI --config wires into stats
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(["--config", str(conf), "stats"])
+            self.assertEqual(rc, 0)
+            self.assertIn(str(conf.resolve()), buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

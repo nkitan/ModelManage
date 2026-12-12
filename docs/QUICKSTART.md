@@ -18,11 +18,30 @@ mm --version
 mm --help
 ```
 
-> Running without installing? Prefix commands with `PYTHONPATH=src python3 -m modelmanage`.
+> Prefer not to use `pip`? Build a standalone single-file executable (`dist/mm`) with stdlib `zipapp`:
+>
+> ```bash
+> python3 scripts/build_zipapp.py
+> ./dist/mm --version
+> ```
+>
+> Or run directly from source without building: `PYTHONPATH=src python3 -m modelmanage`.
 
 ## 2. Point at Your Models Directory
 
-By default, `mm` treats the current working directory as the models root. To run `mm` from anywhere, set `MODELMANAGE_ROOT` in your shell profile (`~/.bashrc` or `~/.zshrc`):
+`mm` resolves paths in this order: CLI flags → `MODELMANAGE_*` env vars → `~/.config/mm/mm.conf` (priority 1) → `../mm.conf` (priority 2) → current working directory.
+
+Create `~/.config/mm/mm.conf` (or a portable `../mm.conf` on your external drive):
+
+```ini
+root = /mnt/modelsext/models
+datasets_dir = /mnt/modelsext/datasets
+dws_dir = /mnt/modelsext/models/dws
+ts_dir = /mnt/modelsext/models/dws/ts
+all_dir = /mnt/modelsext/models/all
+```
+
+Or export `MODELMANAGE_ROOT` in your shell profile (`~/.bashrc` or `~/.zshrc`):
 
 ```bash
 export MODELMANAGE_ROOT=/mnt/modelsext/models

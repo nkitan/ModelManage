@@ -207,6 +207,7 @@ def _cmd_dw_generate(args: argparse.Namespace, config: WorkspaceConfig) -> int:
         dws_dir=config.dws_dir,
         models_root=models_root,
         datasets_root=datasets_root,
+        category_dirs=config.category_dirs,
         output_path=output_path,
         output_dir=output_dir,
         number=args.number,
@@ -607,10 +608,16 @@ def _cmd_stats(args: argparse.Namespace, config: WorkspaceConfig) -> int:
         if stats.dataset_exists
         else f"{stats.datasets_dir} (not created)"
     )
+    config_summary = (
+        ", ".join(str(p) for p in stats.config_files)
+        if stats.config_files
+        else "(none)"
+    )
     print(
         f"Total Size:     {Style.bold(format_bytes(stats.total_bytes))}\n"
         f"Model Weights:  {stats.total_weights} ({stats.total_ggufs} GGUF)\n"
         f"Datasets:       {datasets_summary}\n"
+        f"Config:         {config_summary}\n"
         f"all/ Symlinks:  {stats.valid_links} valid, {stats.dangling_links} dangling\n"
         f"Manifests (t):  {stats.t_count} (next: t{stats.next_t})\n"
         f"Scripts (dw):   {stats.dw_count} (next: dw{stats.next_dw}.sh)"
@@ -748,6 +755,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--datasets-dir", type=str, default=None,
         help="Datasets root directory (default: $MODELMANAGE_DATASETS_DIR or sibling 'datasets' next to --root)",
+    )
+    parser.add_argument(
+        "--config", type=str, default=None,
+        help="Explicit mm.conf path (default search: ~/.config/mm/mm.conf, then ../mm.conf)",
     )
 
     subparsers = parser.add_subparsers(dest="command", metavar="<command>")
@@ -892,15 +903,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.print_help()
         return 0
 
-    config = WorkspaceConfig.resolve(
-        root=args.root,
-        dws_dir=args.dws_dir,
-        ts_dir=args.ts_dir,
-        all_dir=args.all_dir,
-        datasets_dir=args.datasets_dir,
-    )
-
     try:
+        config = WorkspaceConfig.resolve(
+            root=args.root,
+            dws_dir=args.dws_dir,
+            ts_dir=args.ts_dir,
+            all_dir=args.all_dir,
+            datasets_dir=args.datasets_dir,
+            config_file=args.config,
+        )
         return args.handler(args, config)
     except (FileNotFoundError, FileExistsError, ValueError, TmuxError) as exc:
         print(f"{Style.red('Error:')} {exc}", file=sys.stderr)
