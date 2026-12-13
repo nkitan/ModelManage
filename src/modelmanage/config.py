@@ -8,6 +8,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+DEFAULT_EDITOR = "nvim"
+
 _PATH_KEY_ALIASES: dict[str, str] = {
     "root": "root",
     "models_root": "root",
@@ -21,6 +23,11 @@ _PATH_KEY_ALIASES: dict[str, str] = {
     "datasets_dir": "datasets_dir",
     "datasets_root": "datasets_dir",
     "datasets": "datasets_dir",
+}
+
+_SCALAR_KEY_ALIASES: dict[str, str] = {
+    "editor": "editor",
+    "default_editor": "editor",
 }
 
 _GENERAL_SECTIONS = {"", "default", "paths", "modelmanage", "mm"}
@@ -95,12 +102,13 @@ def _resolve_conf_path(raw_value: str, base_dir: Path) -> Path:
 
 @dataclass(frozen=True)
 class ParsedConfigFile:
-    """Paths loaded from a single ``mm.conf`` file."""
+    """Paths and settings loaded from a single ``mm.conf`` file."""
 
     source: Path
     paths: dict[str, Path] = field(default_factory=dict)
     category_dirs: dict[str, Path] = field(default_factory=dict)
     variables: dict[str, str] = field(default_factory=dict)
+    settings: dict[str, str] = field(default_factory=dict)
 
 
 def parse_config_file(
@@ -124,6 +132,7 @@ def parse_config_file(
     base_dir = resolved_file.parent
     paths: dict[str, Path] = {}
     category_dirs: dict[str, Path] = {}
+    settings: dict[str, str] = {}
     variables: dict[str, str] = dict(initial_vars or {})
     variables["config_dir"] = str(base_dir)
     section = ""
@@ -165,6 +174,14 @@ def parse_config_file(
             )
 
         norm_key = key.lower().replace("-", "_")
+        scalar_canonical = _SCALAR_KEY_ALIASES.get(norm_key)
+        if scalar_canonical is not None:
+            settings[scalar_canonical] = expanded_val
+            variables[norm_key] = expanded_val
+            if scalar_canonical not in variables:
+                variables[scalar_canonical] = expanded_val
+            continue
+
         canonical = _PATH_KEY_ALIASES.get(norm_key)
         if canonical is None:
             raise ValueError(f"Unknown config key '{key}' in {resolved_file}:{line_no}")
@@ -179,6 +196,7 @@ def parse_config_file(
         paths=paths,
         category_dirs=category_dirs,
         variables=variables,
+        settings=settings,
     )
 
 
@@ -186,11 +204,12 @@ def load_config_files(
     config_paths: list[Path] | None = None,
     *,
     cwd: Path | None = None,
-) -> tuple[dict[str, Path], dict[str, Path], tuple[Path, ...]]:
+) -> tuple[dict[str, Path], dict[str, Path], dict[str, str], tuple[Path, ...]]:
     """Load config files in priority order (first file in list has highest priority)."""
     candidates = config_paths if config_paths is not None else default_config_paths(cwd=cwd)
     merged_paths: dict[str, Path] = {}
     merged_categories: dict[str, Path] = {}
+    merged_settings: dict[str, str] = {}
     merged_vars: dict[str, str] = {}
     loaded_sources: list[Path] = []
     seen: set[Path] = set()
@@ -210,16 +229,17 @@ def load_config_files(
         parsed = parse_config_file(conf_path, initial_vars=merged_vars)
         merged_paths.update(parsed.paths)
         merged_categories.update(parsed.category_dirs)
+        merged_settings.update(parsed.settings)
         merged_vars.update(parsed.variables)
         loaded_sources.append(parsed.source)
 
     loaded_sources.reverse()
-    return merged_paths, merged_categories, tuple(loaded_sources)
+    return merged_paths, merged_categories, merged_settings, tuple(loaded_sources)
 
 
 @dataclass(frozen=True)
 class WorkspaceConfig:
-    """Resolved paths for a model library workspace."""
+    """Resolved paths and settings for a model library workspace."""
 
     root: Path
     dws_dir: Path
@@ -228,6 +248,7 @@ class WorkspaceConfig:
     datasets_dir: Path
     category_dirs: dict[str, Path] = field(default_factory=dict)
     config_files: tuple[Path, ...] = ()
+    editor: str = DEFAULT_EDITOR
 
     @classmethod
     def resolve(
@@ -239,6 +260,7 @@ class WorkspaceConfig:
         datasets_dir: str | Path | None = None,
         config_file: str | Path | None = None,
         config_paths: list[Path] | None = None,
+        editor: str | None = None,
     ) -> "WorkspaceConfig":
         """Resolve workspace paths from CLI args, env vars, mm.conf files, or CWD.
 
@@ -253,18 +275,18 @@ class WorkspaceConfig:
             explicit = Path(config_file).expanduser().resolve()
             if not explicit.exists():
                 raise FileNotFoundError(f"Config file not found: {explicit}")
-            conf_paths, cat_dirs, loaded = load_config_files([explicit])
+            conf_paths, cat_dirs, conf_settings, loaded = load_config_files([explicit])
         elif config_paths is not None:
-            conf_paths, cat_dirs, loaded = load_config_files(config_paths)
+            conf_paths, cat_dirs, conf_settings, loaded = load_config_files(config_paths)
         elif env_conf := os.environ.get("MODELMANAGE_CONF", "").strip():
             explicit = Path(env_conf).expanduser().resolve()
             if not explicit.exists():
                 raise FileNotFoundError(
                     f"Config file not found (MODELMANAGE_CONF): {explicit}"
                 )
-            conf_paths, cat_dirs, loaded = load_config_files([explicit])
+            conf_paths, cat_dirs, conf_settings, loaded = load_config_files([explicit])
         else:
-            conf_paths, cat_dirs, loaded = load_config_files(None)
+            conf_paths, cat_dirs, conf_settings, loaded = load_config_files(None)
 
         if root is not None:
             resolved_root = Path(root).expanduser().resolve()
@@ -311,6 +333,15 @@ class WorkspaceConfig:
         else:
             resolved_datasets = resolved_root.parent / "datasets"
 
+        if editor is not None and editor.strip():
+            resolved_editor = editor.strip()
+        elif env_editor := os.environ.get("MODELMANAGE_EDITOR", "").strip():
+            resolved_editor = env_editor
+        elif "editor" in conf_settings:
+            resolved_editor = conf_settings["editor"]
+        else:
+            resolved_editor = DEFAULT_EDITOR
+
         return cls(
             root=resolved_root,
             dws_dir=resolved_dws,
@@ -319,6 +350,7 @@ class WorkspaceConfig:
             datasets_dir=resolved_datasets,
             category_dirs=cat_dirs,
             config_files=loaded,
+            editor=resolved_editor,
         )
 
 

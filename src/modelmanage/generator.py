@@ -6,7 +6,7 @@ import os
 import re
 import shlex
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .manifest import DownloadEntry, ParsedManifest, parse_manifest_file
@@ -195,6 +195,163 @@ def _render_entry_commands(
             f"--local-dir {target_expr}"
         )
     return lines
+
+
+@dataclass
+class _TreeNode:
+    dirs: dict[str, "_TreeNode"] = field(default_factory=dict)
+    dir_annotations: dict[str, list[str]] = field(default_factory=dict)
+    files: list[tuple[str, str]] = field(default_factory=list)
+
+
+def _entry_tree_annotation(entry: DownloadEntry) -> str:
+    if entry.kind == "hf_repo":
+        label = "hf dataset" if entry.repo_type == "dataset" else "hf repo"
+        return f"[{label}: {entry.repo_id}]"
+    if entry.kind == "hf_dir":
+        label = "hf dataset dir" if entry.repo_type == "dataset" else "hf dir"
+        return f"[{label}: {entry.repo_id}/{entry.subpath}]"
+    if entry.kind == "git":
+        return f"[git: {entry.url}]"
+    return ""
+
+
+def _resolve_entry_tree_location(
+    entry: DownloadEntry,
+    *,
+    models_root: Path,
+    datasets_root: Path,
+    category_dirs: dict[str, Path] | None = None,
+) -> tuple[Path, list[str], str | None, str]:
+    """Return `(tree_root, dir_parts, leaf_file_or_none, annotation)` for dry-run preview."""
+    if entry.storage == "datasets":
+        tree_root = datasets_root
+        raw_rel = entry.base_dir if entry.kind in ("direct_url", "hf_file") else (entry.target_dir or "")
+        dir_parts = [p for p in raw_rel.strip("/").split("/") if p and p != "."]
+    elif (override := _resolve_category_override(entry, category_dirs)) is not None:
+        _, target_path = override
+        try:
+            rel = target_path.relative_to(models_root)
+            tree_root = models_root
+            dir_parts = [p for p in rel.parts if p and p != "."]
+        except ValueError:
+            cat = entry.category.strip().strip("/")
+            assert category_dirs is not None
+            if cat in category_dirs:
+                mapped_root = category_dirs[cat]
+            else:
+                mapped_root = category_dirs[cat.split("/", 1)[0]]
+            tree_root = mapped_root
+            try:
+                dir_parts = [p for p in target_path.relative_to(mapped_root).parts if p and p != "."]
+            except ValueError:
+                dir_parts = [target_path.name] if target_path.name else []
+    else:
+        tree_root = models_root
+        raw_rel = entry.base_dir if entry.kind in ("direct_url", "hf_file") else (entry.target_dir or "")
+        dir_parts = [p for p in raw_rel.strip("/").split("/") if p and p != "."]
+
+    if entry.kind in ("direct_url", "hf_file"):
+        return tree_root, dir_parts, entry.filename or "", ""
+
+    if entry.kind == "hf_dir" and entry.subpath:
+        dir_parts.extend(p for p in entry.subpath.strip("/").split("/") if p and p != ".")
+    return tree_root, dir_parts, None, _entry_tree_annotation(entry)
+
+
+def _render_tree_children(node: _TreeNode, prefix: str = "") -> list[str]:
+    lines: list[str] = []
+    children: list[tuple[str, str, _TreeNode | None, str]] = []
+
+    for dir_name in sorted(node.dirs):
+        anns = node.dir_annotations.get(dir_name, [])
+        ann_str = " ".join(anns)
+        children.append(("dir", dir_name, node.dirs[dir_name], ann_str))
+
+    for file_name, ann_str in sorted(node.files):
+        children.append(("file", file_name, None, ann_str))
+
+    total = len(children)
+    for idx, (kind, name, child_node, ann_str) in enumerate(children):
+        is_last = idx == total - 1
+        connector = "└── " if is_last else "├── "
+        suffix = f"  {ann_str}" if ann_str else ""
+        if kind == "dir":
+            lines.append(f"{prefix}{connector}{name}/{suffix}")
+            assert child_node is not None
+            next_prefix = prefix + ("    " if is_last else "│   ")
+            lines.extend(_render_tree_children(child_node, next_prefix))
+        else:
+            lines.append(f"{prefix}{connector}{name}{suffix}")
+    return lines
+
+
+def render_manifest_tree(
+    manifest: ParsedManifest,
+    *,
+    models_root: Path | str = "/mnt/modelsext/models",
+    datasets_root: Path | str | None = None,
+    category_dirs: dict[str, Path] | None = None,
+) -> str:
+    """Render a dry-run folder structure tree showing where manifest entries will download."""
+    models_root_path = Path(models_root)
+    datasets_root_path = (
+        Path(datasets_root) if datasets_root is not None else models_root_path.parent / "datasets"
+    )
+
+    if not manifest.entries:
+        return "(no download entries)"
+
+    trees: dict[Path, _TreeNode] = {}
+    root_annotations: dict[Path, list[str]] = {}
+
+    for entry in manifest.entries:
+        tree_root, dir_parts, leaf_file, annotation = _resolve_entry_tree_location(
+            entry,
+            models_root=models_root_path,
+            datasets_root=datasets_root_path,
+            category_dirs=category_dirs,
+        )
+        root_node = trees.setdefault(tree_root, _TreeNode())
+
+        if leaf_file is not None:
+            cursor = root_node
+            for part in dir_parts:
+                cursor = cursor.dirs.setdefault(part, _TreeNode())
+            cursor.files.append((leaf_file, annotation))
+        elif dir_parts:
+            cursor = root_node
+            for part in dir_parts[:-1]:
+                cursor = cursor.dirs.setdefault(part, _TreeNode())
+            leaf_dir = dir_parts[-1]
+            cursor.dirs.setdefault(leaf_dir, _TreeNode())
+            if annotation:
+                cursor.dir_annotations.setdefault(leaf_dir, []).append(annotation)
+        elif annotation:
+            root_annotations.setdefault(tree_root, []).append(annotation)
+
+    ordered_roots: list[Path] = []
+    if models_root_path in trees:
+        ordered_roots.append(models_root_path)
+    extra_roots = sorted(
+        (r for r in trees if r not in {models_root_path, datasets_root_path}),
+        key=str,
+    )
+    ordered_roots.extend(extra_roots)
+    if datasets_root_path in trees and datasets_root_path not in ordered_roots:
+        ordered_roots.append(datasets_root_path)
+
+    blocks: list[str] = []
+    for tree_root in ordered_roots:
+        anns = root_annotations.get(tree_root, [])
+        ann_str = f"  {' '.join(anns)}" if anns else ""
+        root_label = str(tree_root).rstrip("/") or "/"
+        header = f"{root_label}/{ann_str}" if root_label != "/" else f"/{ann_str}"
+        block_lines = [header]
+        block_lines.extend(_render_tree_children(trees[tree_root]))
+        blocks.append("\n".join(block_lines))
+
+    return "\n\n".join(blocks)
 
 
 def render_dw_script(

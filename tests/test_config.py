@@ -316,6 +316,39 @@ class ConfigFileTests(unittest.TestCase):
                     cfg = WorkspaceConfig.resolve()
                     self.assertEqual(cfg.config_files, ())
 
+    def test_editor_configuration_and_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            low_conf = base / "low.conf"
+            high_conf = base / "high.conf"
+            low_conf.write_text("default_editor = nano\n", encoding="utf-8")
+            high_conf.write_text('editor = "code --wait"\n', encoding="utf-8")
+
+            # Default without config or env is nvim
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MODELMANAGE_EDITOR", None)
+                cfg_default = WorkspaceConfig.resolve(config_paths=[])
+                self.assertEqual(cfg_default.editor, "nvim")
+
+                # Single config file using alias `default_editor`
+                cfg_low = WorkspaceConfig.resolve(config_paths=[low_conf])
+                self.assertEqual(cfg_low.editor, "nano")
+
+                # Higher-priority config file overrides lower-priority editor
+                cfg_layered = WorkspaceConfig.resolve(config_paths=[high_conf, low_conf])
+                self.assertEqual(cfg_layered.editor, "code --wait")
+
+            # MODELMANAGE_EDITOR overrides mm.conf
+            with mock.patch.dict(os.environ, {"MODELMANAGE_EDITOR": "vim"}, clear=False):
+                cfg_env = WorkspaceConfig.resolve(config_paths=[high_conf])
+                self.assertEqual(cfg_env.editor, "vim")
+
+                # Explicit argument overrides env and mm.conf
+                cfg_explicit = WorkspaceConfig.resolve(
+                    config_paths=[high_conf], editor="hx"
+                )
+                self.assertEqual(cfg_explicit.editor, "hx")
+
 
 if __name__ == "__main__":
     unittest.main()

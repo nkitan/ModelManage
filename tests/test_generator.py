@@ -9,7 +9,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from modelmanage.generator import generate_dw_file, list_dw_files, next_dw_number
+from modelmanage.generator import (
+    generate_dw_file,
+    list_dw_files,
+    next_dw_number,
+    render_manifest_tree,
+)
+from modelmanage.manifest import parse_manifest
 
 
 class GeneratorTests(unittest.TestCase):
@@ -370,6 +376,51 @@ class GeneratorTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc_bad.returncode, 2)
+
+    def test_render_manifest_tree_structure_and_overrides(self):
+        manifest_text = (
+            "image/ideogram-4.6-dev:\n"
+            "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy/resolve/main/vae/flux2-vae.safetensors\n"
+            "-loras\n"
+            "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy/resolve/main/loras/magic_lora.safetensors\n"
+            "-\n"
+            "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy/resolve/main/text_encoders/encoder.safetensors\n"
+            "\n"
+            "video:\n"
+            "https://github.com/org/VideoRepo.git\n"
+            "org/Wan-GGUF/subdir\n"
+            "\n"
+            "datasets:\n"
+            "harness-hub/UltraTerminal\n"
+        )
+        parsed = parse_manifest(manifest_text)
+        tree = render_manifest_tree(
+            parsed,
+            models_root=Path("/mnt/ext/models"),
+            datasets_root=Path("/mnt/ext/datasets"),
+            category_dirs={"video": Path("/mnt/fast/video")},
+        )
+
+        self.assertIn("/mnt/ext/models/", tree)
+        self.assertIn("ideogram-4.6-dev/", tree)
+        self.assertIn("loras/", tree)
+        self.assertIn("magic_lora.safetensors", tree)
+        self.assertIn("flux2-vae.safetensors", tree)
+        self.assertIn("encoder.safetensors", tree)
+
+        # External category override appears under its own root
+        self.assertIn("/mnt/fast/video/", tree)
+        self.assertIn("VideoRepo-git/  [git: https://github.com/org/VideoRepo.git]", tree)
+        self.assertIn("wan-gguf/", tree)
+        self.assertIn("subdir/  [hf dir: org/Wan-GGUF/subdir]", tree)
+
+        # Datasets appear under datasets_root
+        self.assertIn("/mnt/ext/datasets/", tree)
+        self.assertIn("ultraterminal/  [hf dataset: harness-hub/UltraTerminal]", tree)
+
+        # Empty manifest renders cleanly
+        empty_tree = render_manifest_tree(parse_manifest("# only comments\n"))
+        self.assertEqual(empty_tree, "(no download entries)")
 
 
 if __name__ == "__main__":

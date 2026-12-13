@@ -101,13 +101,14 @@ datasets_dir = {root}/datasets
 dws_dir = {models_dir}/dws
 ts_dir = {dws_dir}/ts
 all_dir = {models_dir}/all
+editor = nvim
 
 # Optional per-category model download path overrides:
 [categories]
 video = {models_dir}/video
 ```
 
-Supported aliases: `root` (`models_root`, `models_dir`), `datasets_dir` (`datasets_root`, `datasets`), `dws_dir` (`dws`), `ts_dir` (`ts`), `all_dir` (`all`). Built-in template variable: `{config_dir}` (the directory containing that `mm.conf`).
+Supported aliases: `root` (`models_root`, `models_dir`), `datasets_dir` (`datasets_root`, `datasets`), `dws_dir` (`dws`), `ts_dir` (`ts`), `all_dir` (`all`), `editor` (`default_editor`, defaults to `nvim`; can also be overridden with `MODELMANAGE_EDITOR`). Built-in template variable: `{config_dir}` (the directory containing that `mm.conf`).
 
 ```bash
 export MODELMANAGE_CONF=/mnt/modelsext/models/ModelManage/mm.conf
@@ -126,12 +127,12 @@ Because `datasets` defaults to the sibling directory of `--root`, mounting the e
 ### 1. Manifest (`t`) Files
 
 ```bash
-# Create the next blank t<N> file (e.g. t21 if t1..t20 exist in dws/ts)
+# Create the next blank t<N> file (e.g. t21 if t1..t20 exist in dws/ts) and open it in nvim/vim/nano (or $VISUAL/$EDITOR)
 mm t new
 mm new-t                    # top-level shortcut
 
-# Create and immediately open in $EDITOR, or pre-populate with template/categories
-mm t new --edit
+# Create without opening an editor, or pre-populate with template/categories
+mm new-t --no-edit
 mm t new --template
 mm t new --categories text,image,video
 
@@ -139,6 +140,7 @@ mm t new --categories text,image,video
 mm t list
 mm t show                   # defaults to latest t file
 mm t show t20
+mm t show t20 --tree        # preview resolved download folder structure
 mm t validate t20
 ```
 
@@ -171,8 +173,9 @@ https://huggingface.co/datasets/org/ocr-ds/resolve/main/shard-000.parquet
 mm dw generate
 mm gen                      # top-level shortcut
 
-# Generate from a specific t file
+# Generate from a specific t file, or preview its folder structure without writing a script
 mm dw generate t20
+mm gen t20 --dry-run
 
 # Generate into the models root directory instead of dws/, or print to stdout
 mm dw generate t20 --in-root
