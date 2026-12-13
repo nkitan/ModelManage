@@ -244,9 +244,9 @@ class WorkspaceConfig:
 
         Precedence (highest to lowest):
         1. Explicit CLI arguments
-        2. ``MODELMANAGE_*`` environment variables
-        3. Config files: ``~/.config/mm/mm.conf`` (priority 1), then ``../mm.conf`` (priority 2)
-           (or the explicit ``config_file`` if provided)
+        2. ``MODELMANAGE_*`` environment variables (including ``MODELMANAGE_CONF``)
+        3. Config files: ``--config``, else ``MODELMANAGE_CONF``, else
+           ``~/.config/mm/mm.conf`` (priority 1) and ``../mm.conf`` (priority 2)
         4. Derived defaults from CWD / ``root``
         """
         if config_file is not None:
@@ -254,8 +254,17 @@ class WorkspaceConfig:
             if not explicit.exists():
                 raise FileNotFoundError(f"Config file not found: {explicit}")
             conf_paths, cat_dirs, loaded = load_config_files([explicit])
-        else:
+        elif config_paths is not None:
             conf_paths, cat_dirs, loaded = load_config_files(config_paths)
+        elif env_conf := os.environ.get("MODELMANAGE_CONF", "").strip():
+            explicit = Path(env_conf).expanduser().resolve()
+            if not explicit.exists():
+                raise FileNotFoundError(
+                    f"Config file not found (MODELMANAGE_CONF): {explicit}"
+                )
+            conf_paths, cat_dirs, loaded = load_config_files([explicit])
+        else:
+            conf_paths, cat_dirs, loaded = load_config_files(None)
 
         if root is not None:
             resolved_root = Path(root).expanduser().resolve()

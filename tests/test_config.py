@@ -243,6 +243,79 @@ class ConfigFileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_config_file(bad_tpl)
 
+    def test_modelmanage_conf_env_var_and_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / "drive"
+            mount.mkdir()
+            env_conf = mount / "custom.conf"
+            env_conf.write_text(
+                "root = ./models\n"
+                "dws_dir = ./custom_dws\n"
+                "datasets_dir = ./datasets\n",
+                encoding="utf-8",
+            )
+            cli_conf = mount / "cli.conf"
+            cli_conf.write_text(
+                "root = ./cli_models\n",
+                encoding="utf-8",
+            )
+            env_dws_override = Path(tmp) / "env_dws_override"
+
+            with mock.patch.dict(os.environ, {"MODELMANAGE_CONF": str(env_conf)}, clear=False):
+                for var in (
+                    "MODELMANAGE_ROOT",
+                    "MODELMANAGE_DWS_DIR",
+                    "MODELMANAGE_TS_DIR",
+                    "MODELMANAGE_ALL_DIR",
+                    "MODELMANAGE_DATASETS_DIR",
+                ):
+                    os.environ.pop(var, None)
+
+                # MODELMANAGE_CONF is honored by WorkspaceConfig.resolve
+                cfg = WorkspaceConfig.resolve()
+                self.assertEqual(cfg.root, (mount / "models").resolve())
+                self.assertEqual(cfg.dws_dir, (mount / "custom_dws").resolve())
+                self.assertEqual(cfg.datasets_dir, (mount / "datasets").resolve())
+                self.assertEqual(cfg.config_files, (env_conf.resolve(),))
+
+                # MODELMANAGE_DWS_DIR still overrides dws_dir from MODELMANAGE_CONF
+                os.environ["MODELMANAGE_DWS_DIR"] = str(env_dws_override)
+                cfg_override = WorkspaceConfig.resolve()
+                self.assertEqual(cfg_override.root, (mount / "models").resolve())
+                self.assertEqual(cfg_override.dws_dir, env_dws_override.resolve())
+                os.environ.pop("MODELMANAGE_DWS_DIR", None)
+
+                # Explicit --config / config_file overrides MODELMANAGE_CONF
+                cfg_cli = WorkspaceConfig.resolve(config_file=cli_conf)
+                self.assertEqual(cfg_cli.root, (mount / "cli_models").resolve())
+                self.assertEqual(cfg_cli.config_files, (cli_conf.resolve(),))
+
+                # End-to-end CLI honors MODELMANAGE_CONF
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = main(["stats"])
+                self.assertEqual(rc, 0)
+                self.assertIn(str(env_conf.resolve()), buf.getvalue())
+
+    def test_modelmanage_conf_edge_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does_not_exist.conf"
+            with mock.patch.dict(os.environ, {"MODELMANAGE_CONF": str(missing)}, clear=False):
+                with self.assertRaises(FileNotFoundError) as ctx:
+                    WorkspaceConfig.resolve()
+                self.assertIn("MODELMANAGE_CONF", str(ctx.exception))
+
+            # Directory path in MODELMANAGE_CONF raises ValueError
+            with mock.patch.dict(os.environ, {"MODELMANAGE_CONF": tmp}, clear=False):
+                with self.assertRaises(ValueError):
+                    WorkspaceConfig.resolve()
+
+            # Empty / whitespace-only MODELMANAGE_CONF is ignored
+            with mock.patch.dict(os.environ, {"MODELMANAGE_CONF": "   "}, clear=False):
+                with mock.patch("modelmanage.config.default_config_paths", return_value=[]):
+                    cfg = WorkspaceConfig.resolve()
+                    self.assertEqual(cfg.config_files, ())
+
 
 if __name__ == "__main__":
     unittest.main()

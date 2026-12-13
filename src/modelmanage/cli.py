@@ -20,7 +20,7 @@ from .cleanup import (
     find_partial_downloads,
     find_weightless_repos,
 )
-from .config import WorkspaceConfig
+from .config import WorkspaceConfig, default_config_paths
 from .dedupe import (
     DEFAULT_CHUNK_MIB,
     DEFAULT_SAMPLE_MIB,
@@ -32,12 +32,26 @@ from .dedupe import (
     find_duplicates,
     scan_ggufs,
 )
+from .doctor import run_doctor
 from .formatting import Style, format_bytes, format_timestamp, render_table
 from .generator import (
     generate_dw_file,
     list_dw_files,
     next_dw_number,
     resolve_dw_file,
+)
+from .inspect_model import inspect_path
+from .inventory import (
+    collect_disk_usage,
+    execute_move,
+    execute_remove,
+    find_models,
+    parse_size,
+    plan_move,
+    plan_remove,
+    resolve_model_target,
+    scan_model_dirs,
+    scan_models,
 )
 from .linker import link_models
 from .manifest import (
@@ -631,6 +645,541 @@ def _cmd_stats(args: argparse.Namespace, config: WorkspaceConfig) -> int:
     return 0
 
 
+def _parse_ext_arg(raw_ext: str | None) -> list[str] | None:
+    if raw_ext is None:
+        return None
+    parts = [p.strip() for p in raw_ext.split(",") if p.strip()]
+    return parts or None
+
+
+def _cmd_ls(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    min_size = parse_size(args.min_size) if args.min_size else None
+    max_size = parse_size(args.max_size) if args.max_size else None
+    if min_size is not None and max_size is not None and min_size > max_size:
+        raise ValueError("--min-size cannot be larger than --max-size")
+
+    if args.dirs:
+        dirs = scan_model_dirs(
+            config,
+            category=args.category,
+            include_datasets=args.datasets,
+            min_size=min_size,
+            sort_by=args.sort,
+            reverse=args.reverse,
+        )
+        if args.limit and args.limit > 0:
+            dirs = dirs[: args.limit]
+
+        if args.json:
+            payload = [
+                {
+                    "category": d.category,
+                    "name": d.rel_path,
+                    "path": str(d.path),
+                    "size_bytes": d.total_bytes,
+                    "weight_files": d.weight_files,
+                    "gguf_files": d.gguf_files,
+                    "total_files": d.total_files,
+                    "mtime": d.latest_mtime,
+                }
+                for d in dirs
+            ]
+            print(json.dumps(payload, indent=2))
+            return 0
+
+        if args.paths:
+            for d in dirs:
+                print(d.path)
+            return 0
+
+        if not dirs:
+            scope = f"category '{args.category}'" if args.category else str(config.root)
+            print(f"No model directories found in {scope}.")
+            return 0
+
+        rows = [
+            [
+                d.category,
+                d.rel_path,
+                str(d.weight_files),
+                str(d.gguf_files),
+                format_bytes(d.total_bytes),
+                format_timestamp(d.latest_mtime) if d.latest_mtime else "-",
+            ]
+            for d in dirs
+        ]
+        print(
+            render_table(
+                ["CATEGORY", "DIRECTORY", "WEIGHTS", "GGUFS", "SIZE", "MODIFIED"],
+                rows,
+                right_align={2, 3, 4},
+            )
+        )
+        total = sum(d.total_bytes for d in dirs)
+        print(f"\n{len(dirs)} director{'y' if len(dirs) == 1 else 'ies'} | Total: {format_bytes(total)}")
+        return 0
+
+    entries = scan_models(
+        config,
+        category=args.category,
+        extensions=_parse_ext_arg(args.ext),
+        include_datasets=args.datasets,
+        min_size=min_size,
+        max_size=max_size,
+        sort_by=args.sort,
+        reverse=args.reverse,
+    )
+    if args.limit and args.limit > 0:
+        entries = entries[: args.limit]
+
+    if args.json:
+        payload = [
+            {
+                "category": e.category,
+                "rel_path": e.rel_path,
+                "path": str(e.path),
+                "size_bytes": e.size_bytes,
+                "ext": e.ext,
+                "quant": e.quant,
+                "mtime": e.mtime,
+                "is_dataset": e.is_dataset,
+            }
+            for e in entries
+        ]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if args.paths:
+        for e in entries:
+            print(e.path)
+        return 0
+
+    if not entries:
+        scope = f"category '{args.category}'" if args.category else str(config.root)
+        print(f"No models found in {scope}.")
+        return 0
+
+    rows = [
+        [
+            e.category,
+            e.rel_path,
+            e.quant,
+            format_bytes(e.size_bytes),
+            format_timestamp(e.mtime),
+        ]
+        for e in entries
+    ]
+    print(
+        render_table(
+            ["CATEGORY", "MODEL", "QUANT", "SIZE", "MODIFIED"],
+            rows,
+            right_align={3},
+        )
+    )
+    total = sum(e.size_bytes for e in entries)
+    print(f"\n{len(entries)} model{'s' if len(entries) != 1 else ''} | Total: {format_bytes(total)}")
+    return 0
+
+
+def _cmd_find(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    matches = find_models(
+        config,
+        args.query,
+        category=args.category,
+        extensions=_parse_ext_arg(args.ext),
+        include_datasets=args.datasets,
+        sort_by=args.sort,
+        reverse=args.reverse,
+    )
+    if args.limit and args.limit > 0:
+        matches = matches[: args.limit]
+
+    if args.json:
+        payload = [
+            {
+                "category": e.category,
+                "rel_path": e.rel_path,
+                "path": str(e.path),
+                "size_bytes": e.size_bytes,
+                "ext": e.ext,
+                "quant": e.quant,
+                "mtime": e.mtime,
+            }
+            for e in matches
+        ]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if args.paths:
+        for e in matches:
+            print(e.path)
+        return 0
+
+    if not matches:
+        print(f"No models matching {args.query!r}.")
+        return 0
+
+    rows = [
+        [
+            e.category,
+            e.rel_path,
+            e.quant,
+            format_bytes(e.size_bytes),
+            format_timestamp(e.mtime),
+        ]
+        for e in matches
+    ]
+    print(
+        render_table(
+            ["CATEGORY", "MODEL", "QUANT", "SIZE", "MODIFIED"],
+            rows,
+            right_align={3},
+        )
+    )
+    total = sum(e.size_bytes for e in matches)
+    print(f"\n{len(matches)} match{'es' if len(matches) != 1 else ''} | Total: {format_bytes(total)}")
+    return 0
+
+
+def _cmd_info(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    target = resolve_model_target(config, args.target)
+    info = inspect_path(target)
+
+    if args.json:
+        payload = {
+            "kind": info.kind,
+            "path": str(info.path),
+            "size_bytes": info.size_bytes,
+            "mtime": info.mtime,
+            "summary": info.summary,
+            "files": [{"path": p, "size_bytes": sz} for p, sz in info.files],
+        }
+        if args.all_kv:
+            payload["metadata"] = info.metadata
+        print(json.dumps(payload, indent=2, default=str))
+        return 0
+
+    print(Style.bold(f"{info.kind.upper()}: {info.path}"))
+    print(f"Size:       {format_bytes(info.size_bytes)}")
+    print(f"Modified:   {format_timestamp(info.mtime)}")
+    for key, val in info.summary.items():
+        label = key.replace("_", " ").capitalize() + ":"
+        if key == "parameters" and isinstance(val, int) and val > 0:
+            if val >= 1_000_000_000:
+                val_str = f"{val / 1_000_000_000:.2f}B ({val:,})"
+            elif val >= 1_000_000:
+                val_str = f"{val / 1_000_000:.2f}M ({val:,})"
+            else:
+                val_str = f"{val:,}"
+        elif key == "header_bytes" and isinstance(val, int):
+            val_str = format_bytes(val)
+        else:
+            val_str = str(val)
+        print(f"{label:<18} {val_str}")
+
+    if info.files:
+        print("\nWeight files:")
+        rows = [[rel, format_bytes(sz)] for rel, sz in info.files[:20]]
+        print(render_table(["FILE", "SIZE"], rows, right_align={1}))
+        if len(info.files) > 20:
+            print(f"  ... ({len(info.files) - 20} more files)")
+
+    if args.all_kv and info.metadata:
+        print("\nMetadata:")
+        for key in sorted(info.metadata):
+            val = str(info.metadata[key])
+            if len(val) > 120:
+                val = val[:117] + "..."
+            print(f"  {key} = {val}")
+
+    return 0
+
+
+def _cmd_du(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    report = collect_disk_usage(
+        config,
+        category=args.category,
+        include_datasets=args.datasets,
+        files_mode=args.files,
+        top=args.top,
+    )
+
+    if args.json:
+        payload = {
+            "mounts": [
+                {
+                    "label": m.label,
+                    "path": str(m.path),
+                    "total_bytes": m.total_bytes,
+                    "used_bytes": m.used_bytes,
+                    "free_bytes": m.free_bytes,
+                }
+                for m in report.mounts
+            ],
+            "total_scanned_bytes": report.total_scanned_bytes,
+            "items": (
+                [
+                    {
+                        "category": f.category,
+                        "name": f.rel_path,
+                        "path": str(f.path),
+                        "size_bytes": f.size_bytes,
+                    }
+                    for f in report.file_items
+                ]
+                if args.files
+                else [
+                    {
+                        "category": d.category,
+                        "name": d.rel_path,
+                        "path": str(d.path),
+                        "size_bytes": d.total_bytes,
+                        "weight_files": d.weight_files,
+                    }
+                    for d in report.dir_items
+                ]
+            ),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if report.mounts:
+        print(Style.bold("Filesystem Capacity"))
+        mount_rows = []
+        for m in report.mounts:
+            pct = (m.used_bytes / m.total_bytes * 100.0) if m.total_bytes else 0.0
+            mount_rows.append(
+                [
+                    m.label,
+                    str(m.path),
+                    format_bytes(m.used_bytes),
+                    format_bytes(m.free_bytes),
+                    format_bytes(m.total_bytes),
+                    f"{pct:.1f}%",
+                ]
+            )
+        print(
+            render_table(
+                ["SCOPE", "PATH", "USED", "FREE", "TOTAL", "USE%"],
+                mount_rows,
+                right_align={2, 3, 4, 5},
+            )
+        )
+        print()
+
+    if args.files:
+        if not report.file_items:
+            print("No model files found.")
+            return 0
+        print(Style.bold(f"Largest Model Files (top {len(report.file_items)})"))
+        rows = []
+        for f in report.file_items:
+            pct = (f.size_bytes / report.total_scanned_bytes * 100.0) if report.total_scanned_bytes else 0.0
+            rows.append([f.category, f.rel_path, format_bytes(f.size_bytes), f"{pct:.1f}%"])
+        print(render_table(["CATEGORY", "FILE", "SIZE", "SHARE"], rows, right_align={2, 3}))
+    else:
+        if not report.dir_items:
+            print("No model directories found.")
+            return 0
+        print(Style.bold(f"Largest Model Directories (top {len(report.dir_items)})"))
+        rows = []
+        for d in report.dir_items:
+            pct = (d.total_bytes / report.total_scanned_bytes * 100.0) if report.total_scanned_bytes else 0.0
+            rows.append(
+                [d.category, d.rel_path, str(d.weight_files), format_bytes(d.total_bytes), f"{pct:.1f}%"]
+            )
+        print(
+            render_table(
+                ["CATEGORY", "DIRECTORY", "WEIGHTS", "SIZE", "SHARE"],
+                rows,
+                right_align={2, 3, 4},
+            )
+        )
+
+    print(f"\nScanned total: {Style.bold(format_bytes(report.total_scanned_bytes))}")
+    return 0
+
+
+def _cmd_rm(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    plan = plan_remove(config, args.targets)
+    mode = Style.red("APPLY") if args.apply else Style.yellow("DRY-RUN")
+    print(f"Remove [{mode}]: {len(plan.targets)} target(s), {format_bytes(plan.total_bytes)} reclaimable")
+
+    rows = [
+        [
+            "DIR" if t.is_dir else "FILE",
+            str(t.path),
+            format_bytes(t.size_bytes),
+            str(len(t.affected_links)),
+        ]
+        for t in plan.targets
+    ]
+    print(render_table(["TYPE", "PATH", "SIZE", "ALL/ LINKS"], rows, right_align={2, 3}))
+
+    if not args.apply:
+        if plan.total_links:
+            print(f"\nWould also prune {plan.total_links} affected symlink(s) in {config.all_dir}.")
+        print(Style.dim("Dry-run complete. Re-run with --apply to execute deletions."))
+        return 0
+
+    removed, pruned, freed, errors = execute_remove(
+        plan,
+        apply=True,
+        prune_links=not args.keep_links,
+    )
+    print(
+        f"\n{Style.green('Removed')} {removed} target(s), freed {format_bytes(freed)}"
+        + (f", pruned {pruned} symlink(s)" if pruned else "")
+        + "."
+    )
+    if errors:
+        for path, err in errors:
+            print(f"  {Style.red('Error')} {path}: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_mv(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    plan = plan_move(config, args.source, args.destination, force=args.force)
+    mode = Style.green("APPLY") if args.apply else Style.yellow("DRY-RUN")
+    kind = "directory" if plan.is_dir else "file"
+    print(f"Move [{mode}] ({kind}, {format_bytes(plan.size_bytes)}):")
+    print(f"  From: {plan.source}")
+    print(f"  To:   {plan.destination}")
+    if plan.affected_links:
+        print(f"  Affected all/ symlinks: {len(plan.affected_links)}")
+
+    if not args.apply:
+        print(Style.dim("\nDry-run complete. Re-run with --apply to execute move."))
+        return 0
+
+    moved, updated, errors = execute_move(
+        plan,
+        apply=True,
+        force=args.force,
+        update_links=not args.no_relink,
+    )
+    if moved:
+        print(
+            f"\n{Style.green('Moved')} to {plan.destination}"
+            + (f" (updated {updated} symlink(s) in {config.all_dir})" if updated else "")
+        )
+    if errors:
+        for path, err in errors:
+            print(f"  {Style.red('Error')} {path}: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    report = run_doctor(config)
+
+    if args.json:
+        payload = {
+            "ok": report.ok_count,
+            "warnings": report.warn_count,
+            "errors": report.error_count,
+            "checks": [
+                {
+                    "section": c.section,
+                    "name": c.name,
+                    "status": c.status,
+                    "detail": c.detail,
+                }
+                for c in report.checks
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        return 1 if report.error_count else 0
+
+    status_styles = {
+        "ok": Style.green("OK  "),
+        "warn": Style.yellow("WARN"),
+        "error": Style.red("ERR "),
+        "info": Style.dim("INFO"),
+    }
+    current_section = ""
+    for item in report.checks:
+        if item.section != current_section:
+            if current_section:
+                print()
+            print(Style.bold(item.section.upper()))
+            current_section = item.section
+        badge = status_styles.get(item.status, item.status.upper())
+        print(f"  [{badge}] {item.name:<16} {item.detail}")
+
+    print(
+        f"\nSummary: {report.ok_count} ok, {report.warn_count} warning(s), {report.error_count} error(s)"
+    )
+    return 1 if report.error_count else 0
+
+
+def _cmd_config(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    search_paths = default_config_paths()
+    env_vars = {
+        key: os.environ[key]
+        for key in (
+            "MODELMANAGE_CONF",
+            "MODELMANAGE_ROOT",
+            "MODELMANAGE_DATASETS_DIR",
+            "MODELMANAGE_DWS_DIR",
+            "MODELMANAGE_TS_DIR",
+            "MODELMANAGE_ALL_DIR",
+        )
+        if os.environ.get(key)
+    }
+
+    if args.json:
+        payload = {
+            "root": str(config.root),
+            "datasets_dir": str(config.datasets_dir),
+            "dws_dir": str(config.dws_dir),
+            "ts_dir": str(config.ts_dir),
+            "all_dir": str(config.all_dir),
+            "category_dirs": {k: str(v) for k, v in sorted(config.category_dirs.items())},
+            "loaded_config_files": [str(p) for p in config.config_files],
+            "default_search_paths": [
+                {"path": str(p), "exists": p.exists()} for p in search_paths
+            ],
+            "env_vars": env_vars,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(Style.bold("Resolved Workspace Paths"))
+    print(f"  root:          {config.root}")
+    print(f"  datasets_dir:  {config.datasets_dir}")
+    print(f"  dws_dir:       {config.dws_dir}")
+    print(f"  ts_dir:        {config.ts_dir}")
+    print(f"  all_dir:       {config.all_dir}")
+
+    if config.category_dirs:
+        print(f"\n{Style.bold('Category Overrides')}")
+        for cat, path in sorted(config.category_dirs.items()):
+            print(f"  {cat:<14} {path}")
+
+    print(f"\n{Style.bold('Loaded Config Files')}")
+    if config.config_files:
+        for p in config.config_files:
+            print(f"  {p}")
+    else:
+        print("  (none)")
+
+    print(f"\n{Style.bold('Environment Variables')}")
+    if env_vars:
+        for k, v in env_vars.items():
+            print(f"  {k}={v}")
+    else:
+        print("  (none set)")
+
+    print(f"\n{Style.bold('Default Config Search Order')}")
+    for idx, p in enumerate(search_paths, start=1):
+        tag = Style.green("exists") if p.exists() else Style.dim("missing")
+        print(f"  {idx}. {p} [{tag}]")
+
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Argument parser construction
 # ---------------------------------------------------------------------------
@@ -758,7 +1307,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--config", type=str, default=None,
-        help="Explicit mm.conf path (default search: ~/.config/mm/mm.conf, then ../mm.conf)",
+        help="Explicit mm.conf path (default: $MODELMANAGE_CONF, then ~/.config/mm/mm.conf, then ../mm.conf)",
     )
 
     subparsers = parser.add_subparsers(dest="command", metavar="<command>")
@@ -887,6 +1436,76 @@ def build_parser() -> argparse.ArgumentParser:
     # 7. `stats`
     stats_parser = subparsers.add_parser("stats", help="Show workspace disk usage, model counts, link health, and script counts")
     stats_parser.set_defaults(handler=_cmd_stats)
+
+    # 8. `ls` (list models)
+    ls_parser = subparsers.add_parser("ls", aliases=["list"], help="List local models (or model directories) across categories")
+    ls_parser.add_argument("category", nargs="?", default=None, help="Filter by category (e.g. text, image, video, datasets)")
+    ls_parser.add_argument("--ext", type=str, default=None, help="Comma-separated extensions (e.g. gguf,safetensors or 'all')")
+    ls_parser.add_argument("--dirs", "--repos", action="store_true", dest="dirs", help="List top-level model directories instead of individual files")
+    ls_parser.add_argument("--datasets", action="store_true", help="Include datasets directory")
+    ls_parser.add_argument("--sort", choices=("name", "size", "mtime", "category"), default="name", help="Sort order (default: name)")
+    ls_parser.add_argument("-r", "--reverse", action="store_true", help="Reverse sort order")
+    ls_parser.add_argument("--min-size", type=str, default=None, help="Minimum size filter (e.g. 500M, 4G)")
+    ls_parser.add_argument("--max-size", type=str, default=None, help="Maximum size filter (e.g. 20G)")
+    ls_parser.add_argument("-n", "--limit", type=int, default=0, help="Show at most N results")
+    ls_parser.add_argument("--paths", action="store_true", help="Print full paths only (one per line)")
+    ls_parser.add_argument("--json", action="store_true", help="Output JSON")
+    ls_parser.set_defaults(handler=_cmd_ls)
+
+    # 9. `find` (search models)
+    find_parser = subparsers.add_parser("find", aliases=["search"], help="Search for models by name, glob, or quantization")
+    find_parser.add_argument("query", type=str, help="Case-insensitive substring or glob pattern (e.g. qwen, '*Q8_0*')")
+    find_parser.add_argument("-c", "--category", type=str, default=None, help="Restrict search to a category")
+    find_parser.add_argument("--ext", type=str, default=None, help="Comma-separated extensions (e.g. gguf,safetensors or 'all')")
+    find_parser.add_argument("--datasets", action="store_true", help="Include datasets directory")
+    find_parser.add_argument("--sort", choices=("name", "size", "mtime", "category"), default="name", help="Sort order (default: name)")
+    find_parser.add_argument("-r", "--reverse", action="store_true", help="Reverse sort order")
+    find_parser.add_argument("-n", "--limit", type=int, default=0, help="Show at most N results")
+    find_parser.add_argument("--paths", action="store_true", help="Print full paths only (one per line)")
+    find_parser.add_argument("--json", action="store_true", help="Output JSON")
+    find_parser.set_defaults(handler=_cmd_find)
+
+    # 10. `info` (inspect model)
+    info_parser = subparsers.add_parser("info", aliases=["inspect"], help="Inspect a GGUF file, safetensors file, or model directory")
+    info_parser.add_argument("target", type=str, help="Model path, filename, or unique workspace query")
+    info_parser.add_argument("--all-kv", action="store_true", help="Print all parsed metadata key/value pairs")
+    info_parser.add_argument("--json", action="store_true", help="Output JSON")
+    info_parser.set_defaults(handler=_cmd_info)
+
+    # 11. `du` (disk usage & space hogs)
+    du_parser = subparsers.add_parser("du", aliases=["disk"], help="Show drive free space and largest model directories or files")
+    du_parser.add_argument("category", nargs="?", default=None, help="Restrict to a category")
+    du_parser.add_argument("--files", action="store_true", help="Show largest individual weight files instead of directories")
+    du_parser.add_argument("--datasets", action="store_true", help="Include datasets directory")
+    du_parser.add_argument("-n", "--top", type=int, default=20, help="Number of largest entries to show (default: 20, 0 = all)")
+    du_parser.add_argument("--json", action="store_true", help="Output JSON")
+    du_parser.set_defaults(handler=_cmd_du)
+
+    # 12. `rm` (safe dry-run-first removal)
+    rm_parser = subparsers.add_parser("rm", aliases=["remove"], help="Safely remove model files or directories (dry-run by default)")
+    rm_parser.add_argument("targets", nargs="+", help="Model path(s), filename(s), or unique workspace query")
+    rm_parser.add_argument("--keep-links", action="store_true", help="Do not prune affected symlinks in all/")
+    rm_parser.add_argument("--apply", action="store_true", help="Execute deletions (default is dry-run)")
+    rm_parser.set_defaults(handler=_cmd_rm)
+
+    # 13. `mv` (safe dry-run-first move / recategorize)
+    mv_parser = subparsers.add_parser("mv", aliases=["move"], help="Move or recategorize a model and update all/ symlinks (dry-run by default)")
+    mv_parser.add_argument("source", type=str, help="Source model path, filename, or unique workspace query")
+    mv_parser.add_argument("destination", type=str, help="Destination category name or path")
+    mv_parser.add_argument("-f", "--force", action="store_true", help="Overwrite destination if it already exists")
+    mv_parser.add_argument("--no-relink", action="store_true", help="Do not update affected symlinks in all/")
+    mv_parser.add_argument("--apply", action="store_true", help="Execute move (default is dry-run)")
+    mv_parser.set_defaults(handler=_cmd_mv)
+
+    # 14. `doctor` (workspace & tool diagnostics)
+    doctor_parser = subparsers.add_parser("doctor", aliases=["check"], help="Check workspace directories, disk space, CLI tools, HF auth, and symlink health")
+    doctor_parser.add_argument("--json", action="store_true", help="Output JSON")
+    doctor_parser.set_defaults(handler=_cmd_doctor)
+
+    # 15. `config` (show active configuration)
+    config_parser = subparsers.add_parser("config", help="Show resolved workspace paths, loaded mm.conf files, and env overrides")
+    config_parser.add_argument("--json", action="store_true", help="Output JSON")
+    config_parser.set_defaults(handler=_cmd_config)
 
     return parser
 

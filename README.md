@@ -10,7 +10,8 @@ A zero-dependency Python CLI for managing a local AI model library: creating num
 - **Model linking (`all/`)**: Scan model categories for `.gguf` (or custom extensions), symlink into `all/`, prune dangling links, detect filename collisions, and support `--dry-run` / `--rebuild`.
 - **Safe model cleanup**: Dry-run by default (`--apply` to execute). Detects dangling symlinks, stale partial downloads (`*.aria2`, `*.part`, `*.tmp`), empty directories, and weightless/code-only repositories.
 - **HDD-friendly GGUF deduplication**: 3-stage pipeline (size grouping -> 3-point sample hash -> full hash) with persistent SQLite cache, supporting both byte-exact and tensor-payload duplicate detection, plus optional `--action symlink|delete`.
-- **Workspace stats**: Per-category disk usage, model weight counts, symlink health, and next `t`/`dw` numbers at a glance.
+- **Model inventory & inspection (`ls`, `find`, `info`, `du`, `rm`, `mv`)**: List and search local models across categories (with quantization detection, size filters, `--dirs`, `--paths`, and `--json`), inspect GGUF / safetensors / `config.json` metadata without external dependencies, view drive free space and largest models, and safely move or delete models (dry-run by default) while keeping `all/` symlinks in sync.
+- **Diagnostics & config (`doctor`, `config`, `stats`)**: Check workspace directories, disk space, CLI tools, HF auth, and symlink health; inspect active `mm.conf` resolution and per-category disk usage.
 
 ## Requirements
 
@@ -41,14 +42,23 @@ Once installed, both `modelmanage` and the short alias `mm` are available on you
 
 ### Standalone Single-File Executable (No `pip` Required)
 
-Build a portable single-file Python `zipapp` executable (`dist/mm`) using only the Python standard library:
+Build and install the portable single-file Python `zipapp` executable (`dist/mm` -> `~/.local/bin/mm`) in one step using only the Python standard library:
+
+```bash
+./scripts/setup.sh
+mm --help
+```
+
+`scripts/setup.sh` accepts `--bin-dir DIR` (default `~/.local/bin`), `--symlink` (symlink `dist/mm` instead of copying), and `--no-compress`.
+
+Or build `dist/mm` manually without installing:
 
 ```bash
 python3 scripts/build_zipapp.py
 ./dist/mm --help
 ```
 
-You can run `dist/mm` directly from the external drive, copy it anywhere, or symlink it into `~/.local/bin/mm` (`ln -sf /path/to/ModelManage/dist/mm ~/.local/bin/mm`). Pass `-o /path/to/output` to choose a custom destination.
+Pass `-o /path/to/output` to choose a custom destination.
 
 You can also invoke it without installing or building via:
 
@@ -72,8 +82,11 @@ You can override these via CLI flags, environment variables, or an `mm.conf` con
 1. CLI flags (`--root`, `--datasets-dir`, `--dws-dir`, `--ts-dir`, `--all-dir`, `--config`)
 2. Environment variables (`MODELMANAGE_ROOT`, `MODELMANAGE_DATASETS_DIR`, `MODELMANAGE_DWS_DIR`, `MODELMANAGE_TS_DIR`, `MODELMANAGE_ALL_DIR`)
 3. Config files:
-   - Priority 1: `~/.config/mm/mm.conf`
-   - Priority 2: `../mm.conf` (relative to the current working directory)
+   - Explicit `--config <path>` (CLI flag)
+   - `MODELMANAGE_CONF` environment variable (explicit path to an `mm.conf` file)
+   - Default search when neither `--config` nor `MODELMANAGE_CONF` is set:
+     - Priority 1: `~/.config/mm/mm.conf`
+     - Priority 2: `../mm.conf` (relative to the current working directory)
 4. Defaults derived from the current working directory
 
 ### Config File (`mm.conf`)
@@ -97,6 +110,8 @@ video = {models_dir}/video
 Supported aliases: `root` (`models_root`, `models_dir`), `datasets_dir` (`datasets_root`, `datasets`), `dws_dir` (`dws`), `ts_dir` (`ts`), `all_dir` (`all`). Built-in template variable: `{config_dir}` (the directory containing that `mm.conf`).
 
 ```bash
+export MODELMANAGE_CONF=/mnt/modelsext/models/ModelManage/mm.conf
+# Or override individual directories directly:
 export MODELMANAGE_ROOT=/mnt/modelsext/models
 export MODELMANAGE_DATASETS_DIR=/mnt/modelsext/datasets
 export MODELMANAGE_DWS_DIR=/mnt/modelsext/models/dws
@@ -193,7 +208,40 @@ mm tmux attach dw24
 mm tmux kill dw24
 ```
 
-### 4. Model Linking, Cleanup, Deduplication & Stats
+### 4. Local Model Inventory, Inspection & Management
+
+```bash
+# List models across categories (with quant detection, sorting, size filters, and --paths/--json)
+mm ls
+mm ls text --sort size --limit 20
+mm ls --dirs --sort size                    # model directories instead of individual files
+mm ls --ext gguf --min-size 4G --paths      # pipeable paths (e.g. into fzf or llama-server)
+
+# Search models by name, glob, or quantization
+mm find qwen
+mm find '*Q8_0*' --category text --paths
+
+# Inspect GGUF headers, safetensors headers, or model directories (config.json)
+mm info Qwen3-8B-Q8_0.gguf
+mm info Qwen3-8B-Q8_0.gguf --all-kv
+mm info image/flux
+
+# Drive free space and largest models
+mm du
+mm du --files -n 15
+
+# Safe dry-run-first model removal & moving (keeps all/ symlinks updated)
+mm rm Qwen3-8B-Q8_0.gguf                    # dry-run preview
+mm rm Qwen3-8B-Q8_0.gguf --apply            # delete and prune affected all/ symlinks
+mm mv text/OldModel archive                 # dry-run preview
+mm mv text/OldModel archive --apply         # move and update affected all/ symlinks
+
+# Diagnostics & resolved configuration
+mm doctor
+mm config
+```
+
+### 5. Model Linking, Cleanup, Deduplication & Stats
 
 ```bash
 # Symlink all .gguf files into all/ (pruning broken links)
@@ -226,10 +274,14 @@ ModelManage/
 ├── README.md
 ├── LICENSE
 ├── scripts/
-│   └── build_zipapp.py         # Zero-dependency stdlib zipapp builder (`dist/mm`)
+│   ├── build_zipapp.py         # Zero-dependency stdlib zipapp builder (`dist/mm`)
+│   └── setup.sh                # Build and install `mm` into `~/.local/bin/mm`
 ├── src/modelmanage/
 │   ├── cli.py                  # Command-line interface & subcommand wiring
 │   ├── config.py               # Workspace path resolution
+│   ├── inventory.py            # Model listing, search, disk usage, safe rm & mv
+│   ├── inspect_model.py        # Stdlib GGUF, safetensors, and model dir inspector
+│   ├── doctor.py               # Workspace, disk, tool, auth, and symlink diagnostics
 │   ├── manifest.py             # t-file creation, numbering, parsing, and validation
 │   ├── generator.py            # dw<X>.sh script numbering and generation
 │   ├── tmux_monitor.py         # Tmux session inspection and live watch dashboard

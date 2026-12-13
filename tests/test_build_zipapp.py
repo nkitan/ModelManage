@@ -14,6 +14,7 @@ from modelmanage import __version__
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build_zipapp.py"
+SETUP_SCRIPT = REPO_ROOT / "scripts" / "setup.sh"
 
 
 def _load_build_module():
@@ -63,6 +64,70 @@ class BuildZipappTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(FileNotFoundError):
                 mod.build_zipapp(Path(tmp) / "mm", source_pkg=Path(tmp) / "missing")
+
+    def test_setup_script_syntax_and_install(self):
+        syntax = subprocess.run(
+            ["bash", "-n", str(SETUP_SCRIPT)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Test copy install into a bin dir containing spaces
+            bin_dir = Path(tmp) / "local bin"
+            res = subprocess.run(
+                [str(SETUP_SCRIPT), "--bin-dir", str(bin_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            installed = bin_dir / "mm"
+            self.assertTrue(installed.is_file())
+            self.assertFalse(installed.is_symlink())
+            self.assertTrue(bool(installed.stat().st_mode & stat.S_IXUSR))
+
+            # Verify installed binary honors MODELMANAGE_CONF
+            ws = Path(tmp) / "ws"
+            (ws / "models").mkdir(parents=True)
+            conf = ws / "mm.conf"
+            conf.write_text("root = ./models\n", encoding="utf-8")
+            stats = subprocess.run(
+                [str(installed), "stats"],
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": "/usr/local/bin:/usr/bin:/bin",
+                    "MODELMANAGE_CONF": str(conf),
+                },
+                check=False,
+            )
+            self.assertEqual(stats.returncode, 0, msg=stats.stderr)
+            self.assertIn(str(conf.resolve()), stats.stdout)
+
+            # Test --symlink install mode
+            sym_bin_dir = Path(tmp) / "sym_bin"
+            sym_res = subprocess.run(
+                [str(SETUP_SCRIPT), "--bin-dir", str(sym_bin_dir), "--symlink"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(sym_res.returncode, 0, msg=sym_res.stderr)
+            sym_installed = sym_bin_dir / "mm"
+            self.assertTrue(sym_installed.is_symlink())
+            self.assertEqual(sym_installed.resolve(), (REPO_ROOT / "dist" / "mm").resolve())
+
+            # Unknown option exits with status 2
+            bad = subprocess.run(
+                [str(SETUP_SCRIPT), "--bogus-option"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(bad.returncode, 2)
 
 
 if __name__ == "__main__":
