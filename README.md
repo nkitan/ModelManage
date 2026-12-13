@@ -181,12 +181,18 @@ mm dw generate t20 --stdout
 # Generate and immediately launch in a detached tmux session
 mm dw generate t20 --run
 
-# List existing dw*.sh scripts or run one in tmux
+# Gracefully unmount the storage root and/or shut down after downloads complete
+mm dw generate t20 --umount
+mm dw generate t20 --umount --shutdown
+mm dw generate t20 --umount --umount-target /mnt/modelsext
+
+# List existing dw*.sh scripts or run one in tmux (optionally enabling umount/shutdown)
 mm dw list
 mm dw run dw24.sh
+mm dw run dw24.sh --umount --shutdown
 ```
 
-Each auto-numbered `dw<X>.sh` defaults its tmux session name to `dw<X>` (override with `--session NAME`), allowing multiple download batches to run concurrently in separate tmux sessions.
+Each auto-numbered `dw<X>.sh` defaults its tmux session name to `dw<X>` (override with `--session NAME`), allowing multiple download batches to run concurrently in separate tmux sessions. Generated scripts also accept `--umount`/`--no-umount`, `--shutdown`/`--no-shutdown`, and `--umount-target PATH` (or `AUTO_UMOUNT=1`, `AUTO_SHUTDOWN=1`, `UMOUNT_TARGET=...`) at runtime; unmount auto-detects the mountpoint containing `MODELS_ROOT`, leaves the mount directory (`cd /`), flushes writes (`sync`), retries `sudo umount`, and skips shutdown if unmount fails.
 
 ### 3. Monitoring Tmux Sessions
 

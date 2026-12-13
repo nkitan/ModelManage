@@ -234,6 +234,7 @@ def start_script_session(
     script_path: Path,
     session_name: str,
     *,
+    script_args: list[str] | None = None,
     runner: Runner = _default_runner,
 ) -> None:
     """Launch a bash script in a new detached tmux session."""
@@ -245,7 +246,10 @@ def start_script_session(
             f"Attach with: tmux attach -t {session_name}"
         )
     resolved = str(script_path.resolve())
-    proc = runner(["tmux", "new-session", "-d", "-s", session_name, "bash", resolved])
+    cmd = ["tmux", "new-session", "-d", "-s", session_name, "bash", resolved]
+    if script_args:
+        cmd.extend(script_args)
+    proc = runner(cmd)
     if proc.returncode != 0:
         raise TmuxError(proc.stderr.strip() or f"Failed to start tmux session {session_name}")
 

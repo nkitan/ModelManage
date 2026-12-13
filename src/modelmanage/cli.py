@@ -216,6 +216,10 @@ def _cmd_dw_generate(args: argparse.Namespace, config: WorkspaceConfig) -> int:
     else:
         datasets_root = config.datasets_dir
 
+    umount_target = (
+        Path(args.umount_target).expanduser().resolve() if args.umount_target else None
+    )
+
     result = generate_dw_file(
         input_path,
         dws_dir=config.dws_dir,
@@ -226,6 +230,9 @@ def _cmd_dw_generate(args: argparse.Namespace, config: WorkspaceConfig) -> int:
         output_dir=output_dir,
         number=args.number,
         session_name=args.session,
+        umount=bool(args.umount),
+        shutdown=bool(args.shutdown),
+        umount_target=umount_target,
         force=args.force,
         stdout_only=stdout_only,
     )
@@ -236,14 +243,24 @@ def _cmd_dw_generate(args: argparse.Namespace, config: WorkspaceConfig) -> int:
 
     assert result.output_path is not None
     print(f"{Style.green('Generated')} {result.output_path}")
-    print(
-        f"  Source:   {input_path}\n"
-        f"  Entries:  {len(result.manifest.entries)}\n"
-        f"  Warnings: {len(result.manifest.warnings)}\n"
-        f"  Session:  {result.session_name}\n"
-        f"  Root:     {models_root}\n"
-        f"  Datasets: {datasets_root}"
-    )
+    post_actions: list[str] = []
+    if args.umount:
+        post_actions.append(
+            f"umount ({umount_target})" if umount_target is not None else "umount (auto-detect root)"
+        )
+    if args.shutdown:
+        post_actions.append("shutdown")
+    summary_lines = [
+        f"  Source:   {input_path}",
+        f"  Entries:  {len(result.manifest.entries)}",
+        f"  Warnings: {len(result.manifest.warnings)}",
+        f"  Session:  {result.session_name}",
+        f"  Root:     {models_root}",
+        f"  Datasets: {datasets_root}",
+    ]
+    if post_actions:
+        summary_lines.append(f"  Post-run: {', '.join(post_actions)}")
+    print("\n".join(summary_lines))
 
     if result.manifest.warnings:
         print(Style.yellow("\nManifest warnings:"))
@@ -287,7 +304,14 @@ def _cmd_dw_list(args: argparse.Namespace, config: WorkspaceConfig) -> int:
 def _cmd_dw_run(args: argparse.Namespace, config: WorkspaceConfig) -> int:
     script_path = resolve_dw_file(config.dws_dir, args.ref, root_dir=config.root)
     session_name = args.session or script_path.stem
-    start_script_session(script_path, session_name)
+    script_args: list[str] = []
+    if args.umount:
+        script_args.append("--umount")
+    if args.shutdown:
+        script_args.append("--shutdown")
+    if args.umount_target:
+        script_args.extend(["--umount-target", str(Path(args.umount_target).expanduser().resolve())])
+    start_script_session(script_path, session_name, script_args=script_args or None)
     print(f"{Style.green('Started')} {script_path.name} in tmux session '{session_name}'.")
     print(f"Attach: tmux attach -t {session_name}  |  Watch: modelmanage tmux watch")
     return 0
@@ -1251,6 +1275,18 @@ def _add_dw_generate_args(parser: argparse.ArgumentParser) -> None:
         help="Overwrite output file if it already exists",
     )
     parser.add_argument(
+        "--umount", action="store_true",
+        help="Gracefully unmount the storage mountpoint after downloads complete",
+    )
+    parser.add_argument(
+        "--shutdown", action="store_true",
+        help="Gracefully shut down the system after downloads complete",
+    )
+    parser.add_argument(
+        "--umount-target", type=str, default=None,
+        help="Explicit mountpoint path to unmount (default: auto-detected from MODELS_ROOT)",
+    )
+    parser.add_argument(
         "--run", action="store_true",
         help="Immediately launch the generated script in a detached tmux session",
     )
@@ -1351,6 +1387,18 @@ def build_parser() -> argparse.ArgumentParser:
     dw_run = dw_sub.add_parser("run", help="Launch a dw<X>.sh script in a detached tmux session")
     dw_run.add_argument("ref", nargs="?", default=None, help="Script path, 'dw23.sh', or '23' (default: latest)")
     dw_run.add_argument("--session", type=str, default=None, help="Custom tmux session name")
+    dw_run.add_argument(
+        "--umount", action="store_true",
+        help="Pass --umount to gracefully unmount the storage mountpoint after completion",
+    )
+    dw_run.add_argument(
+        "--shutdown", action="store_true",
+        help="Pass --shutdown to gracefully shut down the system after completion",
+    )
+    dw_run.add_argument(
+        "--umount-target", type=str, default=None,
+        help="Pass --umount-target PATH to override the unmount target",
+    )
     dw_run.set_defaults(handler=_cmd_dw_run)
 
     # Shortcuts: `generate` / `gen`
