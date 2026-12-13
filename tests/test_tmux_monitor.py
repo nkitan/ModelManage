@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 from modelmanage.tmux_monitor import (
     TmuxError,
     list_sessions,
     render_sessions_table,
     render_watch_frame,
+    start_script_session,
 )
 
 
@@ -95,6 +98,42 @@ class TmuxMonitorTests(unittest.TestCase):
         )
         with self.assertRaises(TmuxError):
             list_sessions(runner=runner)
+
+    def test_start_script_session_forwards_script_args(self):
+        recorded: list[list[str]] = []
+
+        def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            recorded.append(cmd)
+            if cmd[:2] == ["tmux", "has-session"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "dw25.sh"
+            script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            start_script_session(
+                script,
+                "dw25",
+                script_args=["--umount", "--shutdown", "--umount-target", "/mnt/ext"],
+                runner=runner,
+            )
+
+        self.assertEqual(
+            recorded[-1],
+            [
+                "tmux",
+                "new-session",
+                "-d",
+                "-s",
+                "dw25",
+                "bash",
+                str(script.resolve()),
+                "--umount",
+                "--shutdown",
+                "--umount-target",
+                "/mnt/ext",
+            ],
+        )
 
 
 if __name__ == "__main__":

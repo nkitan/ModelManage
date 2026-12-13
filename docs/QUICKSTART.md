@@ -112,6 +112,13 @@ Or launch an existing script later:
 mm dw run
 ```
 
+For overnight runs, you can gracefully unmount the storage root and/or shut down when downloads finish (either at generation time, via `mm dw run`, or by passing `--umount` / `--shutdown` directly to `dw<X>.sh`):
+
+```bash
+mm gen --umount --shutdown --run
+mm dw run dw24.sh --umount --shutdown
+```
+
 ## 5. Monitor Running Downloads
 
 Open the live auto-refreshing `tmux` dashboard:
