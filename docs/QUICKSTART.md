@@ -18,20 +18,26 @@ mm --version
 mm --help
 ```
 
-> Prefer not to use `pip`? Build a standalone single-file executable (`dist/mm`) with stdlib `zipapp`:
+> Prefer not to use `pip`? Build and install the standalone `zipapp` executable into `~/.local/bin/mm` in one command:
 >
 > ```bash
-> python3 scripts/build_zipapp.py
-> ./dist/mm --version
+> ./scripts/setup.sh
+> mm --version
 > ```
 >
 > Or run directly from source without building: `PYTHONPATH=src python3 -m modelmanage`.
 
 ## 2. Point at Your Models Directory
 
-`mm` resolves paths in this order: CLI flags → `MODELMANAGE_*` env vars → `~/.config/mm/mm.conf` (priority 1) → `../mm.conf` (priority 2) → current working directory.
+`mm` resolves paths in this order: CLI flags → `MODELMANAGE_*` env vars → config file (`--config`, else `$MODELMANAGE_CONF`, else `~/.config/mm/mm.conf` then `../mm.conf`) → current working directory.
 
-Create `~/.config/mm/mm.conf` (or a portable `../mm.conf` on your external drive):
+Point `MODELMANAGE_CONF` at an `mm.conf` file in your shell profile (`~/.bashrc` or `~/.zshrc`):
+
+```bash
+export MODELMANAGE_CONF=/mnt/modelsext/models/ModelManage/mm.conf
+```
+
+Or create `~/.config/mm/mm.conf` (or a portable `../mm.conf` on your external drive):
 
 ```ini
 root = /mnt/modelsext/models
@@ -145,6 +151,14 @@ mm dedupe --mode exact --action symlink --apply   # replace duplicates with syml
 
 | Task | Command |
 | --- | --- |
+| List local models (or `--dirs`) | `mm ls` / `mm ls text --sort size` |
+| Search models by name/glob/quant | `mm find qwen` / `mm find '*Q8_0*'` |
+| Inspect GGUF / safetensors / repo | `mm info <model>` |
+| Drive free space & largest models | `mm du` / `mm du --files` |
+| Safe model remove (dry-run / apply) | `mm rm <model>` / `mm rm <model> --apply` |
+| Safe model move & relink | `mm mv <src> <category> --apply` |
+| Check workspace & tools health | `mm doctor` |
+| Show active config & `mm.conf` | `mm config` |
 | Create next blank `t<N>` file | `mm new-t` |
 | Create and open in `$EDITOR` | `mm new-t --edit` |
 | List all `t` manifests | `mm t list` |
