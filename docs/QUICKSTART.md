@@ -45,6 +45,7 @@ datasets_dir = /mnt/modelsext/datasets
 dws_dir = /mnt/modelsext/models/dws
 ts_dir = /mnt/modelsext/models/dws/ts
 all_dir = /mnt/modelsext/models/all
+editor = nvim
 ```
 
 Or export `MODELMANAGE_ROOT` in your shell profile (`~/.bashrc` or `~/.zshrc`):
@@ -64,10 +65,10 @@ mm stats
 
 ## 3. Create a New Download Manifest (`t` File)
 
-`mm t new` inspects `dws/ts/` and creates the next numbered blank file (for example, `t21` if `t2..t20` exist):
+`mm t new` (or `mm new-t`) inspects `dws/ts/` and creates the next numbered blank file (for example, `t21` if `t2..t20` exist), then opens it in `$VISUAL`/`$EDITOR` or `nvim`/`vim`/`nano` (pass `--no-edit` to skip opening an editor):
 
 ```bash
-mm new-t --edit
+mm new-t
 ```
 
 Add the models you want to download and save:
@@ -85,10 +86,11 @@ datasets:
 HuggingFaceFW/fineweb
 ```
 
-Validate the manifest before generating a script:
+Validate the manifest or preview its resulting folder structure before generating a script:
 
 ```bash
 mm t show
+mm gen --dry-run
 mm t validate
 ```
 
@@ -166,9 +168,10 @@ mm dedupe --mode exact --action symlink --apply   # replace duplicates with syml
 | Safe model move & relink | `mm mv <src> <category> --apply` |
 | Check workspace & tools health | `mm doctor` |
 | Show active config & `mm.conf` | `mm config` |
-| Create next blank `t<N>` file | `mm new-t` |
-| Create and open in `$EDITOR` | `mm new-t --edit` |
+| Create next blank `t<N>` file and open in editor | `mm new-t` |
+| Create next blank `t<N>` file without editing | `mm new-t --no-edit` |
 | List all `t` manifests | `mm t list` |
+| Preview `t` manifest folder structure | `mm gen <t_file> --dry-run` / `mm t show --tree` |
 | Generate next `dw<X>.sh` from latest `t` | `mm gen` |
 | Generate and run in `tmux` | `mm gen --run` |
 | Live `tmux` download dashboard | `mm monitor` |

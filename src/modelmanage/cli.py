@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -38,6 +39,7 @@ from .generator import (
     generate_dw_file,
     list_dw_files,
     next_dw_number,
+    render_manifest_tree,
     resolve_dw_file,
 )
 from .inspect_model import inspect_path
@@ -74,10 +76,60 @@ from .tmux_monitor import (
 )
 
 
-def _open_in_editor(path: Path) -> None:
-    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
-    cmd = shlex.split(editor) + [str(path)]
-    subprocess.run(cmd, check=False)
+EDITOR_FALLBACKS: tuple[str, ...] = ("nvim", "vim", "nano")
+
+
+def _parse_editor_command(raw: str | None) -> list[str] | None:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    try:
+        parts = shlex.split(cleaned)
+    except ValueError:
+        return None
+    if parts and shutil.which(parts[0]):
+        return parts
+    return None
+
+
+def _resolve_editor(preferred: str | None = None) -> list[str] | None:
+    """Resolve the editor command: configured editor -> $VISUAL -> $EDITOR -> nvim -> vim -> nano."""
+    if preferred_cmd := _parse_editor_command(preferred):
+        return preferred_cmd
+
+    for env_var in ("VISUAL", "EDITOR"):
+        if env_cmd := _parse_editor_command(os.environ.get(env_var)):
+            return env_cmd
+
+    for candidate in EDITOR_FALLBACKS:
+        if shutil.which(candidate):
+            return [candidate]
+    return None
+
+
+def _open_in_editor(path: Path, *, preferred_editor: str | None = None) -> bool:
+    cmd = _resolve_editor(preferred=preferred_editor)
+    if cmd is None:
+        tried: list[str] = []
+        if preferred_editor and preferred_editor.strip():
+            tried.append(preferred_editor.strip())
+        tried.extend(["$VISUAL", "$EDITOR", *EDITOR_FALLBACKS])
+        print(
+            f"{Style.yellow('Warning:')} No editor found "
+            f"(tried {', '.join(tried)}). "
+            f"Open {path} manually.",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        subprocess.run(cmd + [str(path)], check=False)
+    except OSError as exc:
+        print(
+            f"{Style.yellow('Warning:')} Failed to launch editor {cmd[0]!r}: {exc}",
+            file=sys.stderr,
+        )
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -99,7 +151,7 @@ def _cmd_t_new(args: argparse.Namespace, config: WorkspaceConfig) -> int:
     )
     print(f"{Style.green('Created')} {created}")
     if args.edit:
-        _open_in_editor(created)
+        _open_in_editor(created, preferred_editor=config.editor)
     return 0
 
 
@@ -149,7 +201,16 @@ def _cmd_t_show(args: argparse.Namespace, config: WorkspaceConfig) -> int:
     )
     print()
 
-    if parsed.entries:
+    if getattr(args, "tree", False):
+        print(
+            render_manifest_tree(
+                parsed,
+                models_root=config.root,
+                datasets_root=config.datasets_dir,
+                category_dirs=config.category_dirs,
+            )
+        )
+    elif parsed.entries:
         rows = [
             [
                 str(e.line_number),
@@ -219,6 +280,28 @@ def _cmd_dw_generate(args: argparse.Namespace, config: WorkspaceConfig) -> int:
     umount_target = (
         Path(args.umount_target).expanduser().resolve() if args.umount_target else None
     )
+
+    if args.dry_run:
+        parsed = parse_manifest_file(input_path)
+        print(
+            f"{Style.yellow('[DRY-RUN]')} Folder structure for {Style.bold(input_path.name)} "
+            f"({len(parsed.entries)} entr{'y' if len(parsed.entries) == 1 else 'ies'}, "
+            f"{len(parsed.warnings)} warning{'s' if len(parsed.warnings) != 1 else ''})"
+        )
+        print()
+        print(
+            render_manifest_tree(
+                parsed,
+                models_root=models_root,
+                datasets_root=datasets_root,
+                category_dirs=config.category_dirs,
+            )
+        )
+        if parsed.warnings:
+            print(Style.yellow("\nManifest warnings:"))
+            for w in parsed.warnings:
+                print(f"  line {w.line_number}: {w.message}")
+        return 0
 
     result = generate_dw_file(
         input_path,
@@ -1149,6 +1232,7 @@ def _cmd_config(args: argparse.Namespace, config: WorkspaceConfig) -> int:
             "MODELMANAGE_DWS_DIR",
             "MODELMANAGE_TS_DIR",
             "MODELMANAGE_ALL_DIR",
+            "MODELMANAGE_EDITOR",
         )
         if os.environ.get(key)
     }
@@ -1160,6 +1244,7 @@ def _cmd_config(args: argparse.Namespace, config: WorkspaceConfig) -> int:
             "dws_dir": str(config.dws_dir),
             "ts_dir": str(config.ts_dir),
             "all_dir": str(config.all_dir),
+            "editor": config.editor,
             "category_dirs": {k: str(v) for k, v in sorted(config.category_dirs.items())},
             "loaded_config_files": [str(p) for p in config.config_files],
             "default_search_paths": [
@@ -1176,6 +1261,7 @@ def _cmd_config(args: argparse.Namespace, config: WorkspaceConfig) -> int:
     print(f"  dws_dir:       {config.dws_dir}")
     print(f"  ts_dir:        {config.ts_dir}")
     print(f"  all_dir:       {config.all_dir}")
+    print(f"  editor:        {config.editor}")
 
     if config.category_dirs:
         print(f"\n{Style.bold('Category Overrides')}")
@@ -1222,15 +1308,20 @@ def _add_t_new_args(parser: argparse.ArgumentParser) -> None:
         "--categories", type=str, default=None,
         help="Comma-separated category headers to pre-populate (e.g. text,image,video)",
     )
-    parser.add_argument(
-        "-e", "--edit", action="store_true",
-        help="Open the newly created t file in $VISUAL / $EDITOR",
+    edit_group = parser.add_mutually_exclusive_group()
+    edit_group.add_argument(
+        "-e", "--edit", dest="edit", action="store_true",
+        help="Open the newly created t file in $VISUAL / $EDITOR / nvim / vim / nano (default)",
+    )
+    edit_group.add_argument(
+        "--no-edit", dest="edit", action="store_false",
+        help="Create the t file without opening an editor",
     )
     parser.add_argument(
         "-f", "--force", action="store_true",
         help="Overwrite if the target t file already exists",
     )
-    parser.set_defaults(handler=_cmd_t_new)
+    parser.set_defaults(edit=True, handler=_cmd_t_new)
 
 
 def _add_dw_generate_args(parser: argparse.ArgumentParser) -> None:
@@ -1269,6 +1360,10 @@ def _add_dw_generate_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--stdout", action="store_true",
         help="Print generated script to stdout instead of writing a file",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Preview the resulting download folder structure without writing a dw<X>.sh script",
     )
     parser.add_argument(
         "-f", "--force", action="store_true",
@@ -1352,7 +1447,9 @@ def build_parser() -> argparse.ArgumentParser:
     t_parser = subparsers.add_parser("t", help="Create, list, inspect, and validate t manifest files")
     t_sub = t_parser.add_subparsers(dest="t_command", metavar="<subcommand>")
 
-    t_new = t_sub.add_parser("new", help="Create the next blank t<N> manifest file in dws/ts")
+    t_new = t_sub.add_parser(
+        "new", help="Create the next blank t<N> manifest file in dws/ts and open it in an editor"
+    )
     _add_t_new_args(t_new)
 
     t_list = t_sub.add_parser("list", aliases=["ls"], help="List all t manifest files")
@@ -1360,6 +1457,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     t_show = t_sub.add_parser("show", help="Parse and display a t manifest (default: latest)")
     t_show.add_argument("ref", nargs="?", default=None, help="Manifest path, 't20', or '20'")
+    t_show.add_argument(
+        "--tree", action="store_true",
+        help="Display the resolved download folder structure as a tree",
+    )
     t_show.set_defaults(handler=_cmd_t_show)
 
     t_val = t_sub.add_parser("validate", help="Validate a t manifest for syntax issues")
@@ -1368,7 +1469,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Shortcut: `new-t`
     new_t_shortcut = subparsers.add_parser(
-        "new-t", help="Shortcut for `t new`: create the next blank t<N> file"
+        "new-t", help="Shortcut for `t new`: create the next blank t<N> file and open it in an editor"
     )
     _add_t_new_args(new_t_shortcut)
 
