@@ -7,7 +7,8 @@ Get from install to your first managed model download in under 5 minutes.
 From the repository root:
 
 ```bash
-cd /mnt/modelsext/models/ModelManage
+git clone https://github.com/nkitan/ModelManage.git
+cd ModelManage
 pip install -e .
 ```
 

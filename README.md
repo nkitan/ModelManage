@@ -28,14 +28,15 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for a 5-minute walkthrough and comm
 Install editable from the repository root:
 
 ```bash
-cd /mnt/modelsext/models/ModelManage
+git clone https://github.com/nkitan/ModelManage.git
+cd ModelManage
 pip install -e .
 ```
 
 Or with `uv`:
 
 ```bash
-uv tool install -e /mnt/modelsext/models/ModelManage
+uv tool install -e .
 ```
 
 Once installed, both `modelmanage` and the short alias `mm` are available on your `PATH`.
@@ -308,6 +309,8 @@ ModelManage/
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
+# Or, with the dev extras installed (`pip install -e '.[dev]'`):
+PYTHONPATH=src python3 -m pytest
 ```
 
 ## License
