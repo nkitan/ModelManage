@@ -107,8 +107,11 @@ def render_table(
     widths = [len(h) for h in headers]
     for row in str_rows:
         for i, cell in enumerate(row):
-            if i < len(widths):
-                widths[i] = max(widths[i], len(cell))
+            # Rows wider than the header list extend the column set instead
+            # of indexing past `widths` in fmt_row below.
+            while i >= len(widths):
+                widths.append(0)
+            widths[i] = max(widths[i], len(cell))
 
     def fmt_row(cells: Sequence[str]) -> str:
         parts = []

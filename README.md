@@ -87,7 +87,7 @@ You can override these via CLI flags, environment variables, or an `mm.conf` con
    - `MODELMANAGE_CONF` environment variable (explicit path to an `mm.conf` file)
    - Default search when neither `--config` nor `MODELMANAGE_CONF` is set:
      - Priority 1: `~/.config/mm/mm.conf`
-     - Priority 2: `../mm.conf` (relative to the current working directory)
+     - Priority 2: `../mm.conf` relative to the current working directory, then `../mm.conf` relative to the `mm` executable (so a config beside the install is found when neither the home nor the CWD candidate exists)
 4. Defaults derived from the current working directory
 
 ### Config File (`mm.conf`)
