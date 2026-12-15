@@ -95,6 +95,21 @@ def _make_synthetic_safetensors(path: Path) -> None:
 
 
 class InventoryAndCommandsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Isolate CLI tests from host MODELMANAGE_* env vars / ~/.config/mm/mm.conf,
+        # mirroring CliTests (a leaked MODELMANAGE_CONF pointing at a missing file
+        # otherwise makes every main() call fail).
+        patch_conf = mock.patch("modelmanage.config.default_config_paths", return_value=[])
+        patch_conf.start()
+        self.addCleanup(patch_conf.stop)
+
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("MODELMANAGE_")
+        }
+        patch_env = mock.patch.dict(os.environ, clean_env, clear=True)
+        patch_env.start()
+        self.addCleanup(patch_env.stop)
+
     def _build_workspace(self, tmp: str) -> WorkspaceConfig:
         root = Path(tmp) / "models"
         datasets = Path(tmp) / "datasets"
