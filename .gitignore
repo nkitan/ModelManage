@@ -34,3 +34,7 @@ Thumbs.db
 !.env.example
 *.pem
 *.key
+
+# Local download manifests (t<N> files are per-machine working files;
+# the dws/*.sh scripts generated from them are tracked instead)
+dws/ts/
