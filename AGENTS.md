@@ -2,6 +2,14 @@
 
 Operational and engineering standards for agents working in `ModelManage`.
 
+## Shared standards
+
+This repository follows the shared agent operating standards in `~/Work/public-repos/agentsmd/AGENTS.md`
+(toolchains & commands, coding standards, documentation layout, git workflow, verification).
+Local reference copies live in `docs/` (`ARCHITECTURE.md`, `GIT_WORKFLOW.md`, `STANDARDS.md`, `UI_AND_TOOLCHAINS.md`, `UI_CATALOG.md`).
+Key updated rules: read full files before wide edits, cap noisy command dumps (`head -c 4000` / `tail -c 4000`), use non-interactive git (`GIT_TERMINAL_PROMPT=0`, `--no-pager`), stage explicit paths (no `git add -A` / `git add .` with parallel agents), and no emojis in commits/PRs/code.
+Repo-specific rules below supplement that file.
+
 ## Verification
 
 Run the full test suite after any code change:
