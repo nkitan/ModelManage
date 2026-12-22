@@ -43,6 +43,7 @@ from .generator import (
     resolve_dw_file,
 )
 from .inspect_model import inspect_path
+from .self_upgrade import DEFAULT_UPSTREAM_URL, self_upgrade
 from .inventory import (
     collect_disk_usage,
     execute_move,
@@ -1221,6 +1222,19 @@ def _cmd_doctor(args: argparse.Namespace, config: WorkspaceConfig) -> int:
     return 1 if report.error_count else 0
 
 
+def _cmd_self_upgrade(args: argparse.Namespace, _config: WorkspaceConfig | None = None) -> int:
+    return self_upgrade(
+        explicit_repo=args.repo,
+        upstream_url=args.url,
+        method=args.method,
+        zipapp_output=args.output,
+        no_pull=args.no_pull,
+        check_only=args.check,
+        dry_run=args.dry_run,
+        force=args.force,
+    )
+
+
 def _cmd_config(args: argparse.Namespace, config: WorkspaceConfig) -> int:
     search_paths = default_config_paths()
     env_vars = {
@@ -1656,6 +1670,35 @@ def build_parser() -> argparse.ArgumentParser:
     config_parser.add_argument("--json", action="store_true", help="Output JSON")
     config_parser.set_defaults(handler=_cmd_config)
 
+    # 16. `self-upgrade` (pull latest ModelManage and rebuild/reinstall)
+    self_parser = subparsers.add_parser(
+        "self-upgrade",
+        aliases=["upgrade"],
+        help="Pull latest ModelManage changes and rebuild/reinstall",
+        description=(
+            "Upgrade ModelManage by pulling its git checkout and rebuilding the zipapp "
+            "or reinstalling via pip/uv."
+        ),
+    )
+    self_parser.add_argument("--repo", type=Path, default=None, help="Path to local ModelManage git checkout")
+    self_parser.add_argument(
+        "--url",
+        default=DEFAULT_UPSTREAM_URL,
+        help=f"Upstream git URL when no local checkout is present (default: {DEFAULT_UPSTREAM_URL})",
+    )
+    self_parser.add_argument(
+        "--method",
+        choices=["auto", "zipapp", "pip", "uv"],
+        default="auto",
+        help="Reinstall method (default: auto)",
+    )
+    self_parser.add_argument("-o", "--output", type=Path, default=None, help="Custom zipapp output path")
+    self_parser.add_argument("--no-pull", action="store_true", help="Skip git pull and only rebuild/reinstall")
+    self_parser.add_argument("--check", action="store_true", help="Check if updates are available without modifying files")
+    self_parser.add_argument("--dry-run", action="store_true", help="Preview detected checkout, method, and actions")
+    self_parser.add_argument("--force", action="store_true", help="Pull even if local ModelManage checkout has uncommitted changes")
+    self_parser.set_defaults(handler=_cmd_self_upgrade)
+
     return parser
 
 
@@ -1672,6 +1715,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
+        # Self-upgrade must not depend on a valid workspace/config file.
+        if args.handler is _cmd_self_upgrade:
+            return args.handler(args, None)
         config = WorkspaceConfig.resolve(
             root=args.root,
             dws_dir=args.dws_dir,

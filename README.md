@@ -249,6 +249,12 @@ mm mv text/OldModel archive --apply         # move and update affected all/ syml
 # Diagnostics & resolved configuration
 mm doctor
 mm config
+
+# Self-upgrade from the local git checkout (or upstream) and rebuild/reinstall
+mm self-upgrade --dry-run
+mm self-upgrade --check
+mm self-upgrade
+mm upgrade --method zipapp
 ```
 
 ### 5. Model Linking, Cleanup, Deduplication & Stats
@@ -288,6 +294,7 @@ ModelManage/
 │   └── setup.sh                # Build and install `mm` into `~/.local/bin/mm`
 ├── src/modelmanage/
 │   ├── cli.py                  # Command-line interface & subcommand wiring
+│   ├── self_upgrade.py         # Git pull + zipapp/pip/uv reinstall engine
 │   ├── config.py               # Workspace path resolution
 │   ├── inventory.py            # Model listing, search, disk usage, safe rm & mv
 │   ├── inspect_model.py        # Stdlib GGUF, safetensors, and model dir inspector
