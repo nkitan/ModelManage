@@ -28,9 +28,12 @@ _PATH_KEY_ALIASES: dict[str, str] = {
 _SCALAR_KEY_ALIASES: dict[str, str] = {
     "editor": "editor",
     "default_editor": "editor",
+    "sync_endpoint": "sync_endpoint",
+    "endpoint": "sync_endpoint",
+    "system_tag": "system_tag",
 }
 
-_GENERAL_SECTIONS = {"", "default", "paths", "modelmanage", "mm"}
+_GENERAL_SECTIONS = {"", "default", "paths", "modelmanage", "mm", "model_manage"}
 _TEMPLATE_VAR_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_-]*)\}")
 
 
@@ -174,6 +177,9 @@ def parse_config_file(
             )
 
         norm_key = key.lower().replace("-", "_")
+        if norm_key == "model_store_paths":
+            settings["model_store_paths"] = expanded_val
+            continue
         scalar_canonical = _SCALAR_KEY_ALIASES.get(norm_key)
         if scalar_canonical is not None:
             settings[scalar_canonical] = expanded_val
@@ -249,6 +255,8 @@ class WorkspaceConfig:
     category_dirs: dict[str, Path] = field(default_factory=dict)
     config_files: tuple[Path, ...] = ()
     editor: str = DEFAULT_EDITOR
+    sync_endpoint: str | None = None
+    system_tag: str | None = None
 
     @classmethod
     def resolve(
@@ -342,6 +350,17 @@ class WorkspaceConfig:
         else:
             resolved_editor = DEFAULT_EDITOR
 
+        resolved_sync_endpoint = (
+            os.environ.get("MODELMANAGE_SYNC_ENDPOINT", "").strip()
+            or conf_settings.get("sync_endpoint", "").strip()
+            or None
+        )
+        resolved_system_tag = (
+            os.environ.get("MODELMANAGE_SYSTEM_TAG", "").strip()
+            or conf_settings.get("system_tag", "").strip()
+            or None
+        )
+
         return cls(
             root=resolved_root,
             dws_dir=resolved_dws,
@@ -351,6 +370,8 @@ class WorkspaceConfig:
             category_dirs=cat_dirs,
             config_files=loaded,
             editor=resolved_editor,
+            sync_endpoint=resolved_sync_endpoint,
+            system_tag=resolved_system_tag,
         )
 
 

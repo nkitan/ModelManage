@@ -251,6 +251,7 @@ mm doctor
 mm config
 
 # Self-upgrade from the local git checkout (or upstream) and rebuild/reinstall
+mm sync
 mm self-upgrade --dry-run
 mm self-upgrade --check
 mm self-upgrade

@@ -44,6 +44,7 @@ from .generator import (
 )
 from .inspect_model import inspect_path
 from .self_upgrade import DEFAULT_UPSTREAM_URL, self_upgrade
+from .sync import publish_models, sync_endpoint
 from .inventory import (
     collect_disk_usage,
     execute_move,
@@ -1144,6 +1145,8 @@ def _cmd_rm(args: argparse.Namespace, config: WorkspaceConfig) -> int:
         for path, err in errors:
             print(f"  {Style.red('Error')} {path}: {err}", file=sys.stderr)
         return 1
+    if removed and sync_endpoint(config):
+        publish_models(config, quiet=True)
     return 0
 
 
@@ -1176,6 +1179,8 @@ def _cmd_mv(args: argparse.Namespace, config: WorkspaceConfig) -> int:
         for path, err in errors:
             print(f"  {Style.red('Error')} {path}: {err}", file=sys.stderr)
         return 1
+    if moved and sync_endpoint(config):
+        publish_models(config, quiet=True)
     return 0
 
 
@@ -1220,6 +1225,10 @@ def _cmd_doctor(args: argparse.Namespace, config: WorkspaceConfig) -> int:
         f"\nSummary: {report.ok_count} ok, {report.warn_count} warning(s), {report.error_count} error(s)"
     )
     return 1 if report.error_count else 0
+
+
+def _cmd_sync(args: argparse.Namespace, config: WorkspaceConfig) -> int:
+    return publish_models(config)
 
 
 def _cmd_self_upgrade(args: argparse.Namespace, _config: WorkspaceConfig | None = None) -> int:
@@ -1670,7 +1679,15 @@ def build_parser() -> argparse.ArgumentParser:
     config_parser.add_argument("--json", action="store_true", help="Output JSON")
     config_parser.set_defaults(handler=_cmd_config)
 
-    # 16. `self-upgrade` (pull latest ModelManage and rebuild/reinstall)
+    # 16. `sync` (publish model inventory to Podlab lists endpoint)
+    sync_parser = subparsers.add_parser(
+        "sync",
+        help="Publish local model inventory to the configured Podlab lists endpoint",
+        description="POST scanned model metadata to sync_endpoint with system_tag.",
+    )
+    sync_parser.set_defaults(handler=_cmd_sync)
+
+    # 17. `self-upgrade` (pull latest ModelManage and rebuild/reinstall)
     self_parser = subparsers.add_parser(
         "self-upgrade",
         aliases=["upgrade"],
