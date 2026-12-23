@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,87 @@ from . import __version__
 from .formatting import Style
 
 DEFAULT_UPSTREAM_URL = "https://github.com/nkitan/ModelManage.git"
+_VERSION_RE = re.compile(r'__version__\s*=\s*["\']([^"\']+)["\']')
+
+
+def parse_semver(raw: str) -> tuple[int, int, int]:
+    """Parse an X.Y.Z version string, ignoring pre-release/build suffixes."""
+    match = re.match(r"^\s*(\d+)\.(\d+)\.(\d+)", raw.strip())
+    if not match:
+        raise ValueError(f"Invalid semantic version: {raw!r}")
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def version_is_less(current: str, candidate: str) -> bool:
+    """Return True when ``current`` is strictly older than ``candidate``."""
+    try:
+        return parse_semver(current) < parse_semver(candidate)
+    except ValueError:
+        return False
+
+
+def _extract_version_text(text: str) -> str | None:
+    match = _VERSION_RE.search(text)
+    return match.group(1).strip() if match else None
+
+
+def _read_version_from_path(repo_root: Path) -> str | None:
+    init_file = repo_root / "src" / "modelmanage" / "__init__.py"
+    try:
+        if not init_file.is_file():
+            return None
+        return _extract_version_text(init_file.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+
+
+def _read_version_from_git(repo_root: Path, git_ref: str) -> str | None:
+    for rel in ("src/modelmanage/__init__.py", "pyproject.toml"):
+        res = _git_show(repo_root, git_ref, rel)
+        if res is None:
+            continue
+        ver = _extract_version_text(res) if rel.endswith(".py") else None
+        if ver is None:
+            match = re.search(r'^version\s*=\s*["\']([^"\']+)["\']', res, re.MULTILINE)
+            ver = match.group(1).strip() if match else None
+        if ver:
+            return ver
+    return None
+
+
+def _git_show(repo_root: Path, git_ref: str, rel_path: str) -> str | None:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "show", f"{git_ref}:{rel_path}"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return res.stdout if res.returncode == 0 else None
+
+
+def _clone_upstream_to(temp_root: Path, upstream_url: str, *, name: str = "ModelManage") -> Path:
+    target = temp_root / name
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    res = subprocess.run(
+        ["git", "clone", "--depth", "1", upstream_url, str(target)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=180,
+        check=False,
+    )
+    if res.returncode != 0:
+        err = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else "git clone failed"
+        raise RuntimeError(err)
+    return target
 
 
 @dataclass(frozen=True)
@@ -242,53 +324,64 @@ def self_upgrade(
                 file=sys.stderr,
             )
             return 1
-        if check_only:
-            env = os.environ.copy()
-            env["GIT_TERMINAL_PROMPT"] = "0"
-            r_ls = subprocess.run(
-                ["git", "ls-remote", upstream_url, "HEAD"],
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=30,
-                check=False,
-            )
-            if r_ls.returncode != 0:
-                print(Style.red(f"Error: failed to query {upstream_url}"), file=sys.stderr)
-                return 1
-            remote_sha = r_ls.stdout.split()[0][:7] if r_ls.stdout.strip() else "unknown"
-            print(f"Current version: {__version__} | Upstream HEAD: {remote_sha} ({upstream_url})")
-            return 0
 
-        if target.method == "zipapp" and target.zipapp_path is not None:
+        try:
             with tempfile.TemporaryDirectory(prefix="modelmanage_clone_") as tmp:
-                tmp_repo = Path(tmp) / "ModelManage"
-                env = os.environ.copy()
-                env["GIT_TERMINAL_PROMPT"] = "0"
-                r_cl = subprocess.run(
-                    ["git", "clone", "--depth", "1", upstream_url, str(tmp_repo)],
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=180,
-                    check=False,
-                )
-                if r_cl.returncode != 0:
-                    err = r_cl.stderr.strip().splitlines()[-1] if r_cl.stderr.strip() else "git clone failed"
-                    print(Style.red(f"Error: {err}"), file=sys.stderr)
-                    return 1
-                try:
-                    verified_ver = _rebuild_zipapp(tmp_repo, target.zipapp_path)
-                except (FileNotFoundError, RuntimeError, OSError) as exc:
-                    print(Style.red(f"Error: {exc}"), file=sys.stderr)
-                    return 1
-            print(
-                Style.green(
-                    f"Upgraded zipapp at {target.zipapp_path} from {upstream_url} "
-                    f"(verified: {verified_ver})."
-                )
-            )
-            return 0
+                tmp_repo = _clone_upstream_to(Path(tmp), upstream_url)
+                remote_ver = _read_version_from_path(tmp_repo)
+                current_ver = __version__
+                newer = bool(remote_ver and version_is_less(current_ver, remote_ver))
+                if check_only:
+                    env = os.environ.copy()
+                    env["GIT_TERMINAL_PROMPT"] = "0"
+                    r_ls = subprocess.run(
+                        ["git", "ls-remote", upstream_url, "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=30,
+                        check=False,
+                    )
+                    remote_sha = r_ls.stdout.split()[0][:7] if r_ls.returncode == 0 and r_ls.stdout.strip() else "unknown"
+                    if newer:
+                        print(
+                            Style.yellow(
+                                f"Update available: {current_ver} -> {remote_ver} "
+                                f"(upstream {remote_sha}, {upstream_url})."
+                            )
+                        )
+                    else:
+                        print(
+                            Style.green(
+                                f"ModelManage is up to date ({current_ver}; upstream {remote_ver or remote_sha} @ {remote_sha})."
+                            )
+                        )
+                    return 0
+
+                if remote_ver and not newer and not force:
+                    print(
+                        Style.green(
+                            f"ModelManage is already up to date ({current_ver}; remote {remote_ver})."
+                        )
+                    )
+                    return 0
+
+                if target.method == "zipapp" and target.zipapp_path is not None:
+                    try:
+                        verified_ver = _rebuild_zipapp(tmp_repo, target.zipapp_path)
+                    except (FileNotFoundError, RuntimeError, OSError) as exc:
+                        print(Style.red(f"Error: {exc}"), file=sys.stderr)
+                        return 1
+                    print(
+                        Style.green(
+                            f"Upgraded zipapp at {target.zipapp_path} from {upstream_url} "
+                            f"(verified: {verified_ver})."
+                        )
+                    )
+                    return 0
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            print(Style.red(f"Error: {exc}"), file=sys.stderr)
+            return 1
 
         if target.method in ("pip", "uv"):
             cmd = (
@@ -318,22 +411,35 @@ def self_upgrade(
         if not remote:
             print(Style.red(f"Error: no git remote configured in {repo_root}"), file=sys.stderr)
             return 1
-        r_fetch = _git_run(repo_root, ["fetch", remote, branch], timeout=60)
+        r_fetch = _git_run(
+            repo_root,
+            ["fetch", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"],
+            timeout=60,
+        )
         if r_fetch.returncode != 0:
             err = r_fetch.stderr.strip().splitlines()[-1] if r_fetch.stderr.strip() else "git fetch failed"
             print(Style.red(f"Error: {err}"), file=sys.stderr)
             return 1
         remote_sha = _git_run(repo_root, ["rev-parse", "--short", f"{remote}/{branch}"], timeout=10).stdout.strip()
-        if before_sha == remote_sha:
-            print(Style.green(f"ModelManage is up to date ({__version__} @ {before_sha})."))
-        else:
+        remote_ver = _read_version_from_git(repo_root, f"{remote}/{branch}")
+        current_ver = __version__
+        if remote_ver and version_is_less(current_ver, remote_ver):
             ahead_behind = _git_run(
                 repo_root, ["rev-list", "--count", f"HEAD..{remote}/{branch}"], timeout=10
             ).stdout.strip()
             print(
                 Style.yellow(
-                    f"Update available: {before_sha} -> {remote_sha} "
-                    f"({ahead_behind or '?'} commit(s) behind {remote}/{branch})."
+                    f"Update available: {current_ver} -> {remote_ver} "
+                    f"({before_sha} -> {remote_sha}, {ahead_behind or '?'} commit(s) behind {remote}/{branch})."
+                )
+            )
+        elif before_sha == remote_sha:
+            print(Style.green(f"ModelManage is up to date ({current_ver} @ {before_sha})."))
+        else:
+            print(
+                Style.green(
+                    f"ModelManage is up to date ({current_ver}; local checkout {before_sha}, "
+                    f"upstream {remote_ver or remote_sha})."
                 )
             )
         return 0
@@ -342,6 +448,32 @@ def self_upgrade(
         if not remote:
             print(Style.red(f"Error: no git remote configured in {repo_root}"), file=sys.stderr)
             return 1
+
+        # Fetch latest refs and only upgrade when the remote version is newer.
+        r_fetch_pre = _git_run(
+            repo_root,
+            ["fetch", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"],
+            timeout=60,
+        )
+        if r_fetch_pre.returncode != 0:
+            err = r_fetch_pre.stderr.strip().splitlines()[-1] if r_fetch_pre.stderr.strip() else "git fetch failed"
+            print(Style.red(f"Error: {err}"), file=sys.stderr)
+            return 1
+        remote_ver = _read_version_from_git(repo_root, f"{remote}/{branch}")
+        if remote_ver and __version__ and not version_is_less(__version__, remote_ver) and not force:
+            if parse_semver(__version__) > parse_semver(remote_ver):
+                print(
+                    Style.green(
+                        f"ModelManage local version {__version__} is newer than remote {remote_ver}; no upgrade performed."
+                    )
+                )
+            else:
+                print(
+                    Style.green(
+                        f"ModelManage is already up to date ({__version__}; remote {remote_ver})."
+                    )
+                )
+            return 0
 
         # Verify working tree cleanliness before pulling
         if not force:

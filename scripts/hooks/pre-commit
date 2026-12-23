@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Automatically bump ModelManage's patch version on every commit.
+set -euo pipefail
+
+if [[ "${MODELMANAGE_SKIP_BUMP:-0}" == "1" ]]; then
+    exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+# Nothing staged? Nothing to version.
+if git diff --cached --quiet; then
+    exit 0
+fi
+
+read_version_from_git() {
+    local ref="$1"
+    git show "${ref}:src/modelmanage/__init__.py" 2>/dev/null \
+        | sed -nE 's/^__version__[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
+        | head -n 1
+}
+
+head_ver="$(read_version_from_git HEAD || true)"
+staged_ver="$(git show :src/modelmanage/__init__.py 2>/dev/null \
+    | sed -nE 's/^__version__[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
+    | head -n 1 || true)"
+
+# If this commit already includes an explicit version change, keep it.
+if [[ -n "$head_ver" && -n "$staged_ver" && "$head_ver" != "$staged_ver" ]]; then
+    exit 0
+fi
+
+bump_out="$(python3 "$REPO_ROOT/scripts/bump_version.py" --repo "$REPO_ROOT" --part patch)"
+git add -- "$REPO_ROOT/src/modelmanage/__init__.py" "$REPO_ROOT/pyproject.toml"
+printf 'Auto-bumped ModelManage version: %s\n' "$bump_out" >&2

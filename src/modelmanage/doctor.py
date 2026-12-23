@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from . import __version__
 from .config import WorkspaceConfig
 from .dedupe import HASH_ALGO
 from .formatting import format_bytes
@@ -91,6 +92,7 @@ def run_doctor(
     report = DoctorReport()
 
     # 1. Config
+    report.checks.append(CheckItem("config", "version", "ok", __version__))
     if config.config_files:
         files_str = ", ".join(str(p) for p in config.config_files)
         report.checks.append(CheckItem("config", "mm.conf", "ok", files_str))
