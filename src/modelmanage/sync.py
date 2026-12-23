@@ -6,11 +6,12 @@ import json
 import os
 import re
 import socket
+import ssl
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from .config import WorkspaceConfig
+from .config import WorkspaceConfig, normalize_path
 from .inventory import scan_models
 
 _PARAM_RE = re.compile(r"(?i)(?<![a-z0-9])(\d+(?:\.\d+)?)\s*[bB](?![a-z0-9])")
@@ -41,6 +42,39 @@ def _parameter_count(name: str) -> str | None:
     return f"{match.group(1)}B" if match else None
 
 
+def _sync_ssl_context(endpoint: str) -> ssl.SSLContext | None:
+    if not endpoint.lower().startswith("https://"):
+        return None
+    context = ssl.create_default_context()
+    candidates = [
+        os.environ.get("MODELMANAGE_SYNC_CA_CERT", "").strip(),
+        "/etc/ssl/certs/podlab-ca-cert.pem",
+        "/etc/servu/certs/podlab-ca.crt",
+        "/etc/ssl/certs/podlab-ca.pem",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).expanduser().is_file():
+            try:
+                context.load_verify_locations(cafile=str(Path(candidate).expanduser()))
+                break
+            except (OSError, ssl.SSLError):
+                continue
+    return context
+
+
+def _storage_type(config: WorkspaceConfig, path: str) -> str:
+    resolved = normalize_path(path)
+    stores = [normalize_path(p) for p in config.model_store_paths]
+    stores.append(normalize_path(config.root))
+    for store in stores:
+        try:
+            resolved.relative_to(store)
+            return "internal"
+        except ValueError:
+            continue
+    return "external"
+
+
 def _collect_models(config: WorkspaceConfig) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     for entry in scan_models(config):
@@ -48,11 +82,17 @@ def _collect_models(config: WorkspaceConfig) -> list[dict[str, object]]:
         fmt = entry.ext.lstrip(".").upper() or None
         quant = None if entry.quant == "-" else entry.quant
         family = re.split(r"[-_.\s]", name, maxsplit=1)[0].lower() or None
+        folder = str(Path(entry.rel_path).parent)
+        if folder == ".":
+            folder = entry.category
         items.append(
             {
                 "name": name,
                 "variant": quant,
                 "path": str(entry.path),
+                "folder": folder,
+                "modelType": entry.category,
+                "storageType": _storage_type(config, str(entry.path)),
                 "format": fmt,
                 "quantization": quant,
                 "specialType": _special_type(name),
@@ -82,8 +122,13 @@ def publish_models(config: WorkspaceConfig, *, quiet: bool = False) -> int:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    context = _sync_ssl_context(endpoint)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with (
+            urllib.request.urlopen(req, timeout=30, context=context)
+            if context is not None
+            else urllib.request.urlopen(req, timeout=30)
+        ) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]

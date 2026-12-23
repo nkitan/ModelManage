@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "modelmanage"
-version = "1.0.2"
+version = "1.0.3"
 description = "AI model downloading, manifest generation, tmux monitoring, linking, deduplication, and cleanup CLI."
 readme = "README.md"
 license = { text = "MIT" }

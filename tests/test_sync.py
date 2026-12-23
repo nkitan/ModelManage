@@ -70,6 +70,9 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual(model["quantization"], "Q4_K_M")
                 self.assertEqual(model["format"], "GGUF")
                 self.assertEqual(model["sizeBytes"], 16)
+                self.assertEqual(model["modelType"], "text")
+                self.assertEqual(model["folder"], "text")
+                self.assertIn(model["storageType"], ("internal", "external"))
         finally:
             server.shutdown()
             server.server_close()

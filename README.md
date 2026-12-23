@@ -11,6 +11,7 @@ A zero-dependency Python CLI for managing a local AI model library: creating num
 - **Safe model cleanup**: Dry-run by default (`--apply` to execute). Detects dangling symlinks, stale partial downloads (`*.aria2`, `*.part`, `*.tmp`), empty directories, and weightless/code-only repositories.
 - **HDD-friendly GGUF deduplication**: 3-stage pipeline (size grouping -> 3-point sample hash -> full hash) with persistent SQLite cache, supporting both byte-exact and tensor-payload duplicate detection, plus optional `--action symlink|delete`.
 - **Model inventory & inspection (`ls`, `find`, `info`, `du`, `rm`, `mv`)**: List and search local models across categories (with quantization detection, size filters, `--dirs`, `--paths`, and `--json`), inspect GGUF / safetensors / `config.json` metadata without external dependencies, view drive free space and largest models, and safely move or delete models (dry-run by default) while keeping `all/` symlinks in sync.
+- **Podlab inventory sync (`sync`)**: Publishes the scanned model inventory (name, quant/format, size, type/category, folder, storage type, device ID) to the Podlab lists endpoint.
 - **Diagnostics & config (`doctor`, `config`, `stats`)**: Check workspace directories, disk space, CLI tools, HF auth, and symlink health; inspect active `mm.conf` resolution and per-category disk usage.
 
 ## Requirements
