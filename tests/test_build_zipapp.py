@@ -35,12 +35,20 @@ class BuildZipappTests(unittest.TestCase):
             self.assertTrue(built.is_file())
             self.assertTrue(bool(built.stat().st_mode & stat.S_IXUSR))
 
+            # Isolate subprocesses from the host HOME/config.
+            isolated_home = Path(tmp) / "home"
+            isolated_home.mkdir()
+            isolated_env = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": str(isolated_home),
+            }
+
             # Execute directly without PYTHONPATH to confirm self-contained bundle
             ver = subprocess.run(
                 [str(built), "--version"],
                 capture_output=True,
                 text=True,
-                env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+                env=isolated_env,
                 check=False,
             )
             self.assertEqual(ver.returncode, 0, msg=ver.stderr)
@@ -53,7 +61,7 @@ class BuildZipappTests(unittest.TestCase):
                 [sys.executable, str(built), "--root", str(ws_root), "stats"],
                 capture_output=True,
                 text=True,
-                env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+                env=isolated_env,
                 check=False,
             )
             self.assertEqual(stats.returncode, 0, msg=stats.stderr)
@@ -90,6 +98,8 @@ class BuildZipappTests(unittest.TestCase):
             self.assertTrue(bool(installed.stat().st_mode & stat.S_IXUSR))
 
             # Verify installed binary honors MODELMANAGE_CONF
+            isolated_home = Path(tmp) / "home"
+            isolated_home.mkdir()
             ws = Path(tmp) / "ws"
             (ws / "models").mkdir(parents=True)
             conf = ws / "mm.conf"
@@ -100,6 +110,7 @@ class BuildZipappTests(unittest.TestCase):
                 text=True,
                 env={
                     "PATH": "/usr/local/bin:/usr/bin:/bin",
+                    "HOME": str(isolated_home),
                     "MODELMANAGE_CONF": str(conf),
                 },
                 check=False,

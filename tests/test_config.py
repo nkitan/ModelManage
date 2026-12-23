@@ -113,6 +113,41 @@ class ConfigFileTests(unittest.TestCase):
                 cfg_cli = WorkspaceConfig.resolve(dws_dir=cli_dws, config_paths=[conf])
                 self.assertEqual(cfg_cli.dws_dir, cli_dws.resolve())
 
+    def test_model_store_paths_parsing_and_env_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "mm.conf"
+            store_a = Path(tmp) / "store_a"
+            store_b = Path(tmp) / "store_b"
+            conf.write_text(
+                f'model_store_paths = ["{store_a}", "./store_b"]\n',
+                encoding="utf-8",
+            )
+            cfg = WorkspaceConfig.resolve(config_paths=[conf])
+            self.assertEqual(cfg.model_store_paths, (store_a.resolve(), store_b.resolve()))
+
+            # Environment override (os.pathsep-separated) wins over config.
+            env_val = os.pathsep.join([str(store_b), str(store_a), str(store_b)])
+            with mock.patch.dict(os.environ, {"MODELMANAGE_MODEL_STORE_PATHS": env_val}):
+                cfg_env = WorkspaceConfig.resolve(config_paths=[conf])
+            self.assertEqual(cfg_env.model_store_paths, (store_b.resolve(), store_a.resolve()))
+
+            comma_conf = Path(tmp) / "comma.conf"
+            comma_conf.write_text(f"model_store_paths = {store_a}, {store_b}\n", encoding="utf-8")
+            cfg_comma = WorkspaceConfig.resolve(config_paths=[comma_conf])
+            self.assertEqual(cfg_comma.model_store_paths, (store_a.resolve(), store_b.resolve()))
+
+    def test_invalid_model_store_paths_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for content in (
+                "model_store_paths = [\"unterminated\"\n",
+                "model_store_paths = [1, 2]\n",
+                'model_store_paths = ["ok", ""]\n',
+            ):
+                conf = Path(tmp) / "bad.conf"
+                conf.write_text(content, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    parse_config_file(conf)
+
     def test_invalid_config_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
             bad_syntax = Path(tmp) / "bad_syntax.conf"

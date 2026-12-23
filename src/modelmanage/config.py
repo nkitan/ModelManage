@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -57,18 +58,26 @@ def default_config_paths(
     """Return default config file locations in priority order (highest first).
 
     Priority 1: ``~/.config/mm/mm.conf``
-    Priority 2: ``../mm.conf`` (relative to ``cwd``, and relative to the ``mm`` binary)
+    Priority 2: ``../mm.conf`` when ``cwd`` is a ``models`` directory (portable drive layout)
+    Priority 3: ``<repo>/mm.conf`` when the executable runs from ``<repo>/dist/mm``
     """
     base_cwd = (cwd or Path.cwd()).expanduser().resolve()
-    paths: list[Path] = [
-        Path.home() / ".config" / "mm" / "mm.conf",
-        base_cwd.parent / "mm.conf",
-    ]
+    paths: list[Path] = [Path.home() / ".config" / "mm" / "mm.conf"]
+
+    # Portable external-drive layout: <mount>/models (CWD) + <mount>/mm.conf.
+    # Guard against guessing arbitrary parent directories (e.g. ~/.config/mm).
+    if base_cwd.name.lower() == "models":
+        cwd_parent_conf = (base_cwd.parent / "mm.conf").resolve()
+        if cwd_parent_conf not in paths:
+            paths.append(cwd_parent_conf)
+
+    # Repo checkout/zipapp layout: <repo>/dist/mm -> <repo>/mm.conf.
+    # Guard against arbitrary grandparent paths (e.g. ~/.local/bin/mm).
     exe = _resolve_executable_path(executable_path)
-    if exe is not None:
-        exe_parent_conf = exe.parent.parent / "mm.conf"
-        if exe_parent_conf not in paths:
-            paths.append(exe_parent_conf)
+    if exe is not None and exe.parent.name.lower() == "dist":
+        exe_repo_conf = (exe.parent.parent / "mm.conf").resolve()
+        if exe_repo_conf not in paths:
+            paths.append(exe_repo_conf)
     return paths
 
 
@@ -112,6 +121,48 @@ class ParsedConfigFile:
     category_dirs: dict[str, Path] = field(default_factory=dict)
     variables: dict[str, str] = field(default_factory=dict)
     settings: dict[str, str] = field(default_factory=dict)
+    model_store_paths: tuple[Path, ...] | None = None
+
+
+def _parse_model_store_paths(
+    raw_value: str,
+    base_dir: Path,
+    source: Path,
+    line_no: int,
+) -> tuple[Path, ...]:
+    """Parse ``model_store_paths`` as a JSON list (or a single/comma-separated path)."""
+    text = raw_value.strip()
+    if not text:
+        return ()
+    if text.startswith("["):
+        try:
+            items = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Invalid model_store_paths JSON list in {source}:{line_no}: {exc}"
+            ) from exc
+        if not isinstance(items, list):
+            raise ValueError(
+                f"Invalid model_store_paths in {source}:{line_no} (expected a JSON list of paths)"
+            )
+    else:
+        items = text.split(",")
+
+    resolved_paths: list[Path] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError(
+                f"Invalid model_store_paths entry in {source}:{line_no}: expected string paths"
+            )
+        cleaned = item.strip()
+        if not cleaned:
+            raise ValueError(
+                f"Empty model_store_paths entry in {source}:{line_no}"
+            )
+        resolved = _resolve_conf_path(cleaned, base_dir)
+        if resolved not in resolved_paths:
+            resolved_paths.append(resolved)
+    return tuple(resolved_paths)
 
 
 def parse_config_file(
@@ -136,6 +187,7 @@ def parse_config_file(
     paths: dict[str, Path] = {}
     category_dirs: dict[str, Path] = {}
     settings: dict[str, str] = {}
+    model_store_paths: tuple[Path, ...] | None = None
     variables: dict[str, str] = dict(initial_vars or {})
     variables["config_dir"] = str(base_dir)
     section = ""
@@ -178,7 +230,11 @@ def parse_config_file(
 
         norm_key = key.lower().replace("-", "_")
         if norm_key == "model_store_paths":
-            settings["model_store_paths"] = expanded_val
+            parsed_store_paths = _parse_model_store_paths(
+                expanded_val, base_dir, resolved_file, line_no
+            )
+            model_store_paths = parsed_store_paths
+            settings["model_store_paths"] = json.dumps([str(p) for p in parsed_store_paths])
             continue
         scalar_canonical = _SCALAR_KEY_ALIASES.get(norm_key)
         if scalar_canonical is not None:
@@ -203,6 +259,7 @@ def parse_config_file(
         category_dirs=category_dirs,
         variables=variables,
         settings=settings,
+        model_store_paths=model_store_paths,
     )
 
 
@@ -243,6 +300,42 @@ def load_config_files(
     return merged_paths, merged_categories, merged_settings, tuple(loaded_sources)
 
 
+def _dedupe_paths(paths: list[Path]) -> tuple[Path, ...]:
+    unique: list[Path] = []
+    for path in paths:
+        if path not in unique:
+            unique.append(path)
+    return tuple(unique)
+
+
+def _decode_model_store_paths(raw: str | None) -> tuple[Path, ...]:
+    """Decode persisted ``model_store_paths`` JSON from merged config settings."""
+    if not raw:
+        return ()
+    try:
+        items = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid model_store_paths setting: {raw!r}") from exc
+    if not isinstance(items, list):
+        raise ValueError("Invalid model_store_paths setting: expected JSON list")
+    paths: list[Path] = []
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        paths.append(Path(item.strip()).expanduser().resolve())
+    return _dedupe_paths(paths)
+
+
+def _parse_env_path_list(raw: str) -> tuple[Path, ...]:
+    """Parse ``MODELMANAGE_MODEL_STORE_PATHS`` separated by ``os.pathsep``."""
+    paths = [
+        Path(item.strip()).expanduser().resolve()
+        for item in raw.split(os.pathsep)
+        if item.strip()
+    ]
+    return _dedupe_paths(paths)
+
+
 @dataclass(frozen=True)
 class WorkspaceConfig:
     """Resolved paths and settings for a model library workspace."""
@@ -257,6 +350,7 @@ class WorkspaceConfig:
     editor: str = DEFAULT_EDITOR
     sync_endpoint: str | None = None
     system_tag: str | None = None
+    model_store_paths: tuple[Path, ...] = ()
 
     @classmethod
     def resolve(
@@ -275,8 +369,10 @@ class WorkspaceConfig:
         Precedence (highest to lowest):
         1. Explicit CLI arguments
         2. ``MODELMANAGE_*`` environment variables (including ``MODELMANAGE_CONF``)
-        3. Config files: ``--config``, else ``MODELMANAGE_CONF``, else
-           ``~/.config/mm/mm.conf`` (priority 1) and ``../mm.conf`` (priority 2)
+        3. Config files: ``--config``, else ``MODELMANAGE_CONF``, else default search:
+           ``~/.config/mm/mm.conf`` (priority 1), portable ``../mm.conf`` when CWD
+           is a ``models`` directory (priority 2), and repo ``mm.conf`` for
+           ``<repo>/dist/mm`` (priority 3)
         4. Derived defaults from CWD / ``root``
         """
         if config_file is not None:
@@ -361,6 +457,14 @@ class WorkspaceConfig:
             or None
         )
 
+        env_store_paths = os.environ.get("MODELMANAGE_MODEL_STORE_PATHS", "").strip()
+        if env_store_paths:
+            resolved_model_store_paths = _parse_env_path_list(env_store_paths)
+        else:
+            resolved_model_store_paths = _decode_model_store_paths(
+                conf_settings.get("model_store_paths")
+            )
+
         return cls(
             root=resolved_root,
             dws_dir=resolved_dws,
@@ -372,6 +476,7 @@ class WorkspaceConfig:
             editor=resolved_editor,
             sync_endpoint=resolved_sync_endpoint,
             system_tag=resolved_system_tag,
+            model_store_paths=resolved_model_store_paths,
         )
 
 

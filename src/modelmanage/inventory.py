@@ -154,8 +154,48 @@ def discover_category_roots(
         entries.append((cat_name, resolved, False))
 
     # 2. Top-level directories in config.root
+    root_resolved = config.root.expanduser().resolve()
     if config.root.is_dir():
         for child in sorted(config.root.iterdir()):
+            if not child.is_dir() or child.is_symlink():
+                continue
+            if child.name in PROTECTED_TOP_DIRS or child.name.startswith("."):
+                continue
+            resolved = child.resolve()
+            if resolved == all_resolved or resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            entries.append((child.name, resolved, False))
+
+    # 2b. Additional model store roots (`model_store_paths` in mm.conf)
+    scanned_roots = {root_resolved}
+    for store_path in config.model_store_paths:
+        store = store_path.expanduser().resolve()
+        if store in scanned_roots or store == all_resolved:
+            continue
+        if any(store == seen or seen in store.parents for seen in seen_paths):
+            continue
+        if not store.is_dir():
+            continue
+        scanned_roots.add(store)
+        try:
+            store_children = sorted(store.iterdir())
+        except OSError:
+            continue
+
+        # A flat store with weight files directly inside becomes one category.
+        has_direct_weights = any(
+            f.is_file() and not f.is_symlink() and f.suffix.lower() in WEIGHT_EXTENSIONS
+            for f in store_children
+        )
+        if has_direct_weights:
+            if store not in seen_paths:
+                seen_paths.add(store)
+                entries.append((store.name, store, False))
+            continue
+
+        # Otherwise treat each top-level child directory as a category.
+        for child in store_children:
             if not child.is_dir() or child.is_symlink():
                 continue
             if child.name in PROTECTED_TOP_DIRS or child.name.startswith("."):
