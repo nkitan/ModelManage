@@ -90,6 +90,7 @@ def _storage_type(config: WorkspaceConfig, path: str) -> str:
 
 def _collect_models(config: WorkspaceConfig) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
+    host_tag = system_tag(config)
     for entry in scan_models(config):
         name = Path(entry.rel_path).stem
         fmt = entry.ext.lstrip(".").upper() or None
@@ -98,6 +99,8 @@ def _collect_models(config: WorkspaceConfig) -> list[dict[str, object]]:
         folder = str(Path(entry.rel_path).parent)
         if folder == ".":
             folder = entry.category
+        storage_type = _storage_type(config, str(entry.path))
+        external = storage_type == "external"
         items.append(
             {
                 "name": name,
@@ -105,7 +108,9 @@ def _collect_models(config: WorkspaceConfig) -> list[dict[str, object]]:
                 "path": str(entry.path),
                 "folder": folder,
                 "modelType": entry.category,
-                "storageType": _storage_type(config, str(entry.path)),
+                "storageType": storage_type,
+                "systemTag": "external" if external else host_tag,
+                "tags": ["external"] if external else [],
                 "format": fmt,
                 "quantization": quant,
                 "specialType": _special_type(name),

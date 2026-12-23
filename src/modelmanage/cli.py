@@ -1727,7 +1727,7 @@ def build_parser() -> argparse.ArgumentParser:
     sync_parser = subparsers.add_parser(
         "sync",
         help="Publish local model inventory (including external disks) to the configured Podlab lists endpoint",
-        description="POST scanned model metadata to sync_endpoint with system_tag; models from model_store_paths are tagged storageType=external.",
+        description="POST scanned model metadata to sync_endpoint with system_tag; models from model_store_paths are tagged external.",
     )
     sync_parser.set_defaults(handler=_cmd_sync)
 
