@@ -47,3 +47,9 @@ Code as if every failure mode will occur in production on multi-terabyte model s
 
 - [`README.md`](README.md) — CLI command reference, manifest syntax, and environment variables. Update when adding or renaming subcommands or flags.
 - [`docs/QUICKSTART.md`](docs/QUICKSTART.md) — End-to-end user walkthrough and cheat sheet. Update when changing default workflows or top-level aliases (`new-t`, `gen`, `monitor`).
+
+## Versioning & Hooks
+
+- Keep `src/modelmanage/__init__.py` and `pyproject.toml` versions in sync via `scripts/bump_version.py`.
+- `scripts/hooks/pre-commit` auto-bumps the patch version on every commit; install with `scripts/install_hooks.sh` (also run by `scripts/setup.sh`).
+- `self-upgrade` compares semantic versions and only upgrades when the remote version is newer (unless `--force`).

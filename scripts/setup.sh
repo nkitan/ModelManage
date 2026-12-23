@@ -115,6 +115,10 @@ case ":${PATH:-}:" in
         ;;
 esac
 
+if [[ -d "$REPO_ROOT/.git" && -x "$REPO_ROOT/scripts/install_hooks.sh" ]]; then
+    "$REPO_ROOT/scripts/install_hooks.sh" >/dev/null || true
+fi
+
 if [[ -f "$REPO_ROOT/mm.conf" && -z "${MODELMANAGE_CONF:-}" ]]; then
     echo ""
     echo "Tip: Point mm at this repo's config from anywhere with:"

@@ -11,6 +11,7 @@ without touching the filesystem.  Normal paths keep standard ``Path`` semantics.
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import Iterator
 
@@ -52,6 +53,17 @@ def _load_mounts() -> tuple[tuple[str, str], ...]:
 
 
 _MOUNTS = _load_mounts()
+_MOUNTS_LOADED_AT = time.monotonic()
+
+
+def _mounts() -> tuple[tuple[str, str], ...]:
+    """Return mountinfo entries, refreshed periodically so late mounts are seen."""
+    global _MOUNTS, _MOUNTS_LOADED_AT
+    now = time.monotonic()
+    if now - _MOUNTS_LOADED_AT > 2.0:
+        _MOUNTS = _load_mounts()
+        _MOUNTS_LOADED_AT = now
+    return _MOUNTS
 
 
 def _is_under(path: str, mount_point: str) -> bool:
@@ -62,7 +74,8 @@ def _is_under(path: str, mount_point: str) -> bool:
 
 def is_blocked(path: Path | str) -> bool:
     """Return True when ``path`` lies in an autofs subtree with no real mount."""
-    if not _MOUNTS:
+    mounts = _mounts()
+    if not mounts:
         return False
     try:
         raw = os.fspath(path)
@@ -70,7 +83,7 @@ def is_blocked(path: Path | str) -> bool:
         return False
     normalized = os.path.normpath(os.path.expanduser(raw))
     matched: list[tuple[int, str]] = []
-    for mount_point, fstype in _MOUNTS:
+    for mount_point, fstype in mounts:
         if _is_under(normalized, mount_point):
             matched.append((len(mount_point), fstype))
     if not matched:

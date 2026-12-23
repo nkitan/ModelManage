@@ -184,6 +184,9 @@ mm dedupe --mode exact --action symlink --apply   # replace duplicates with syml
 | Safe model remove (dry-run / apply) | `mm rm <model>` / `mm rm <model> --apply` |
 | Safe model move & relink | `mm mv <src> <category> --apply` |
 | Check workspace & tools health | `mm doctor` |
+| Print version / command help | `mm version` / `mm help <command>` |
+| Upgrade only when a newer version exists | `mm self-upgrade --check` / `mm self-upgrade` |
+| Show resolved config | `mm config` |
 | Show active config & `mm.conf` | `mm config` |
 | Create next blank `t<N>` file and open in editor | `mm new-t` |
 | Create next blank `t<N>` file without editing | `mm new-t --no-edit` |

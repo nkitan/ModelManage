@@ -297,6 +297,21 @@ mm dedupe --mode exact --action symlink --apply   # execute
 mm stats
 ```
 
+## Standard CLI Commands
+
+Every installation exposes the same core command set:
+
+| Command | Purpose |
+| --- | --- |
+| `mm version` / `mm --version` / `mm -V` | Print the installed semantic version. |
+| `mm help [COMMAND]` / `mm --help` | Show top-level or command-specific help. |
+| `mm doctor [--json]` | Check config, workspace paths, disk space, tools, auth, symlinks, and upgrade/version-hook setup. |
+| `mm config [--json]` | Show resolved paths, loaded config files, and environment overrides. |
+| `mm status` / `mm stats` | Show workspace inventory and health summary. |
+| `mm self-upgrade` | Fetch/compare versions and upgrade only when the remote version is strictly newer (`--check`, `--dry-run`, `--force`). |
+
+Every commit to this repository automatically bumps the patch version in `src/modelmanage/__init__.py` and `pyproject.toml` via `scripts/hooks/pre-commit` (install with `scripts/install_hooks.sh`; `scripts/setup.sh` does this automatically). `scripts/bump_version.py` supports manual `patch|minor|major` or `--set X.Y.Z` bumps.
+
 ## Repository Layout
 
 ```text
