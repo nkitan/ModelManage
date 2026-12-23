@@ -11,7 +11,7 @@ A zero-dependency Python CLI for managing a local AI model library: creating num
 - **Safe model cleanup**: Dry-run by default (`--apply` to execute). Detects dangling symlinks, stale partial downloads (`*.aria2`, `*.part`, `*.tmp`), empty directories, and weightless/code-only repositories.
 - **HDD-friendly GGUF deduplication**: 3-stage pipeline (size grouping -> 3-point sample hash -> full hash) with persistent SQLite cache, supporting both byte-exact and tensor-payload duplicate detection, plus optional `--action symlink|delete`.
 - **Model inventory & inspection (`ls`, `find`, `info`, `du`, `rm`, `mv`)**: List and search local models across categories (with quantization detection, size filters, `--dirs`, `--paths`, and `--json`), inspect GGUF / safetensors / `config.json` metadata without external dependencies, view drive free space and largest models, and safely move or delete models (dry-run by default) while keeping `all/` symlinks in sync.
-- **Podlab inventory sync (`sync`)**: Publishes the scanned model inventory (name, quant/format, size, type/category, folder, storage type, device ID) to the Podlab lists endpoint.
+- **Podlab inventory sync (`sync`)**: Publishes the scanned model inventory (name, quant/format, size, type/category, folder, storage type, device ID) to the Podlab lists endpoint, including models on attached external disks from `model_store_paths` tagged `storageType: external`.
 - **Diagnostics & config (`doctor`, `config`, `stats`)**: Check workspace directories, disk space, CLI tools, HF auth, and symlink health; inspect active `mm.conf` resolution and per-category disk usage.
 
 ## Requirements
@@ -122,7 +122,7 @@ video = {models_dir}/video
 
 Supported aliases: `root` (`models_root`, `models_dir`), `datasets_dir` (`datasets_root`, `datasets`), `dws_dir` (`dws`), `ts_dir` (`ts`), `all_dir` (`all`), `editor` (`default_editor`, defaults to `nvim`), `sync_endpoint` (`endpoint`), `system_tag`, and `model_store_paths`. Built-in template variable: `{config_dir}` (the directory containing that `mm.conf`).
 
-`model_store_paths` accepts a JSON list (`["/path/a", "/path/b"]`), a comma-separated list, or a single path. Relative entries resolve against the config file directory, and duplicates are ignored. Each configured location is scanned as an additional model store: a directory containing weight files directly (including symlinked weights such as `/mnt/localllms/all`) becomes one category, while any other directory has its top-level subdirectories scanned as categories. `MODELMANAGE_MODEL_STORE_PATHS` overrides the config value using `os.pathsep` (`:` on Linux) as the separator.
+`model_store_paths` accepts a JSON list (`["/path/a", "/path/b"]`), a comma-separated list, or a single path. Relative entries resolve against the config file directory, and duplicates are ignored. Each configured location is scanned as an additional model store: a directory containing weight files directly (including symlinked weights such as `/mnt/localllms/all`) becomes one category, while any other directory has its top-level subdirectories scanned as categories. Models discovered in these additional stores are published by `mm sync` with `storageType: external` (models under the primary `root` are `internal` unless that path is also listed in `model_store_paths`). `MODELMANAGE_MODEL_STORE_PATHS` overrides the config value using `os.pathsep` (`:` on Linux) as the separator.
 
 ```bash
 export MODELMANAGE_CONF=/mnt/modelsext/models/ModelManage/mm.conf

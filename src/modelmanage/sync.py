@@ -62,16 +62,29 @@ def _sync_ssl_context(endpoint: str) -> ssl.SSLContext | None:
     return context
 
 
+def _path_is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
 def _storage_type(config: WorkspaceConfig, path: str) -> str:
+    """Classify a model path for Podlab sync.
+
+    Models discovered in configured additional model stores
+    (``model_store_paths``) live on attached/external disks and are tagged
+    ``external``. Models under the primary workspace ``root`` are ``internal``
+    unless their path is part of an external store (for example when ``root``
+    itself points at a mounted external drive that is also listed there).
+    """
     resolved = normalize_path(path)
-    stores = [normalize_path(p) for p in config.model_store_paths]
-    stores.append(normalize_path(config.root))
-    for store in stores:
-        try:
-            resolved.relative_to(store)
-            return "internal"
-        except ValueError:
-            continue
+    for store_path in config.model_store_paths:
+        if _path_is_within(resolved, normalize_path(store_path)):
+            return "external"
+    if _path_is_within(resolved, normalize_path(config.root)):
+        return "internal"
     return "external"
 
 
