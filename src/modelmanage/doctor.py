@@ -12,6 +12,7 @@ from typing import Callable
 from .config import WorkspaceConfig
 from .dedupe import HASH_ALGO
 from .formatting import format_bytes
+from .fs import path_exists, path_is_dir, path_is_file, path_is_symlink, path_resolve
 from .tmux_monitor import Runner, TmuxError, list_sessions
 
 WhichFn = Callable[[str], str | None]
@@ -47,12 +48,12 @@ class DoctorReport:
 
 
 def _check_dir(label: str, path: Path, *, required: bool) -> CheckItem:
-    if path.is_dir():
+    if path_is_dir(path):
         writable = os.access(path, os.W_OK)
         if writable:
             return CheckItem("workspace", label, "ok", str(path))
         return CheckItem("workspace", label, "warn", f"{path} (not writable)")
-    if path.exists():
+    if path_exists(path):
         return CheckItem("workspace", label, "error", f"{path} (exists but is not a directory)")
     status = "warn" if required else "info"
     return CheckItem("workspace", label, status, f"{path} (does not exist yet)")
@@ -65,7 +66,7 @@ def _check_hf_token(home: Path | None = None) -> CheckItem:
         return CheckItem("auth", "HF token", "ok", "set via $HUGGING_FACE_HUB_TOKEN")
     base = home or Path.home()
     token_file = base / ".cache" / "huggingface" / "token"
-    if token_file.is_file():
+    if path_is_file(token_file):
         try:
             if token_file.read_text(encoding="utf-8").strip():
                 return CheckItem("auth", "HF token", "ok", f"found at {token_file}")
@@ -129,7 +130,7 @@ def run_doctor(
     report.checks.append(_check_dir("datasets_dir", config.datasets_dir, required=False))
     for store_path in config.model_store_paths:
         try:
-            exists = store_path.expanduser().is_dir()
+            exists = path_is_dir(store_path.expanduser())
         except OSError:
             exists = False
         report.checks.append(
@@ -143,9 +144,9 @@ def run_doctor(
 
     # Free space on root mount
     probe = config.root
-    while not probe.exists() and probe != probe.parent:
+    while not path_exists(probe) and probe != probe.parent:
         probe = probe.parent
-    if probe.exists():
+    if path_exists(probe):
         try:
             du = shutil.disk_usage(probe)
             free_pct = (du.free / du.total * 100.0) if du.total else 0.0
@@ -205,12 +206,16 @@ def run_doctor(
     report.checks.append(_check_hf_token(home=home))
 
     # 5. Workspace health
-    if config.all_dir.is_dir():
+    if path_is_dir(config.all_dir):
         valid = 0
         dangling = 0
-        for item in config.all_dir.iterdir():
-            if item.is_symlink():
-                if item.exists():
+        try:
+            all_entries = sorted(config.all_dir.iterdir())
+        except OSError:
+            all_entries = []
+        for item in all_entries:
+            if path_is_symlink(item):
+                if path_exists(item):
                     valid += 1
                 else:
                     dangling += 1

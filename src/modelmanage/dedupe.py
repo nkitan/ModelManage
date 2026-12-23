@@ -10,6 +10,8 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+
+from .fs import path_is_dir, path_is_file, path_is_symlink, walk_sorted
 from typing import Iterable
 
 from .config import xdg_cache_dir
@@ -131,20 +133,17 @@ def scan_ggufs(root: Path, *, exclude_dirs: set[str] | None = None) -> list[File
     if exclude_dirs:
         excludes.update(exclude_dirs)
     out: list[FileInfo] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in excludes)
-        for name in sorted(filenames):
+    for current, _dirnames, filenames in walk_sorted(root, prune_dir_names=excludes):
+        for name in filenames:
             if not name.lower().endswith(".gguf"):
                 continue
-            path = Path(dirpath) / name
-            if path.is_symlink():
-                continue
+            path = current / name
             try:
-                st = path.stat()
+                if os.path.islink(path):
+                    continue
+                st = os.lstat(path)
             except OSError as exc:
                 eprint(f"warning: cannot stat {path}: {exc}")
-                continue
-            if not path.is_file():
                 continue
             out.append(FileInfo(path.resolve(), st.st_size, st.st_mtime_ns))
     return out

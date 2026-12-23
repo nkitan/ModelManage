@@ -12,6 +12,16 @@ from typing import Iterable
 
 from .cleanup import PROTECTED_TOP_DIRS, WEIGHT_EXTENSIONS
 from .config import WorkspaceConfig, normalize_path
+from .fs import (
+    path_exists,
+    path_is_dir,
+    path_is_file,
+    path_is_symlink,
+    path_lexists,
+    path_resolve,
+    safe_stat,
+    walk_sorted,
+)
 
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGTPE]?i?B?)?\s*$", re.IGNORECASE)
 
@@ -148,16 +158,20 @@ def discover_category_roots(
     # 1. Explicit [categories] overrides from mm.conf first (authoritative name)
     for cat_name, cat_path in sorted(config.category_dirs.items()):
         resolved = normalize_path(cat_path)
-        if resolved == all_resolved or resolved in seen_paths or not resolved.is_dir():
+        if resolved == all_resolved or resolved in seen_paths or not path_is_dir(resolved):
             continue
         seen_paths.add(resolved)
         entries.append((cat_name, resolved, False))
 
     # 2. Top-level directories in config.root
     root_resolved = normalize_path(config.root)
-    if config.root.is_dir():
-        for child in sorted(config.root.iterdir()):
-            if not child.is_dir() or child.is_symlink():
+    if path_is_dir(config.root):
+        try:
+            root_children = sorted(config.root.iterdir())
+        except OSError:
+            root_children = []
+        for child in root_children:
+            if not path_is_dir(child) or path_is_symlink(child):
                 continue
             if child.name in PROTECTED_TOP_DIRS or child.name.startswith("."):
                 continue
@@ -175,7 +189,7 @@ def discover_category_roots(
             continue
         if any(store == seen or seen in store.parents for seen in seen_paths):
             continue
-        if not store.is_dir():
+        if not path_is_dir(store):
             continue
         scanned_roots.add(store)
         try:
@@ -186,7 +200,7 @@ def discover_category_roots(
         # A flat store with weight files (or valid weight symlinks) directly
         # inside becomes one category. `Path.is_file()` follows symlinks.
         has_direct_weights = any(
-            f.suffix.lower() in WEIGHT_EXTENSIONS and f.is_file()
+            f.suffix.lower() in WEIGHT_EXTENSIONS and path_is_file(f)
             for f in store_children
         )
         if has_direct_weights:
@@ -197,7 +211,7 @@ def discover_category_roots(
 
         # Otherwise treat each top-level child directory as a category.
         for child in store_children:
-            if not child.is_dir() or child.is_symlink():
+            if not path_is_dir(child) or path_is_symlink(child):
                 continue
             if child.name in PROTECTED_TOP_DIRS or child.name.startswith("."):
                 continue
@@ -210,7 +224,7 @@ def discover_category_roots(
     # 3. Datasets directory (optional or explicitly requested)
     if include_datasets or (category is not None and category.lower() == "datasets"):
         ds_resolved = normalize_path(config.datasets_dir)
-        if ds_resolved.is_dir() and ds_resolved not in seen_paths:
+        if path_is_dir(ds_resolved) and ds_resolved not in seen_paths:
             seen_paths.add(ds_resolved)
             entries.append(("datasets", ds_resolved, True))
 
@@ -248,43 +262,36 @@ def scan_models(
         # symlinked weights; allow those top-level links without indexing
         # symlinks (e.g. dedupe links) inside normal category trees.
         is_flat_store = cat_dir_resolved in flat_stores
-        for dirpath, dirnames, filenames in os.walk(cat_dir):
-            current = Path(dirpath)
-            dirnames[:] = sorted(
-                d
-                for d in dirnames
-                if d != ".git"
-                and d != "__pycache__"
-                and normalize_path(current / d) != all_resolved
-            )
-            for fname in sorted(filenames):
+        for current, _dirnames, filenames in walk_sorted(
+            cat_dir, prune_dir_names={".git", "__pycache__"}
+        ):
+            for fname in filenames:
                 fpath = current / fname
-                if fpath.is_symlink():
-                    if not (is_flat_store and current == cat_dir and fpath.is_file()):
-                        continue
-                lower = fname.lower()
-                if not is_dataset and exts and not lower.endswith(exts):
-                    continue
-                if is_dataset and extensions is not None and exts and not lower.endswith(exts):
-                    continue
                 try:
-                    st = fpath.stat()
+                    is_link = os.path.islink(fpath)
+                    if is_link:
+                        if not (is_flat_store and current == cat_dir and path_is_file(fpath)):
+                            continue
+                    lower = fname.lower()
+                    if not is_dataset and exts and not lower.endswith(exts):
+                        continue
+                    if is_dataset and extensions is not None and exts and not lower.endswith(exts):
+                        continue
+                    st = os.stat(fpath) if is_link else os.lstat(fpath)
                 except OSError:
                     continue
                 if min_size is not None and st.st_size < min_size:
                     continue
                 if max_size is not None and st.st_size > max_size:
                     continue
-                rel = str(fpath.relative_to(cat_dir))
-                ext = fpath.suffix.lower() or "-"
                 results.append(
                     ModelEntry(
                         category=cat_name,
-                        rel_path=rel,
+                        rel_path=str(fpath.relative_to(cat_dir)),
                         path=fpath,
                         size_bytes=st.st_size,
                         mtime=st.st_mtime,
-                        ext=ext,
+                        ext=fpath.suffix.lower() or "-",
                         quant=detect_quant_tag(fname) if not is_dataset else "-",
                         is_dataset=is_dataset,
                     )
@@ -326,6 +333,40 @@ def scan_model_dirs(
     flat_stores = {normalize_path(p) for p in config.model_store_paths}
     results: list[ModelDirEntry] = []
 
+    weight_exts = tuple(WEIGHT_EXTENSIONS)
+
+    def _aggregate_dir(directory: Path) -> tuple[int, int, int, int, float]:
+        total_bytes = 0
+        weight_files = 0
+        gguf_files = 0
+        total_files = 0
+        latest_mtime = 0.0
+        try:
+            latest_mtime = directory.stat().st_mtime
+        except OSError:
+            pass
+        for current, _dirnames, filenames in walk_sorted(
+            directory, prune_dir_names={".git", "__pycache__"}
+        ):
+            for fname in filenames:
+                fpath = current / fname
+                try:
+                    if os.path.islink(fpath):
+                        continue
+                    st = os.lstat(fpath)
+                except OSError:
+                    continue
+                total_bytes += st.st_size
+                total_files += 1
+                if st.st_mtime > latest_mtime:
+                    latest_mtime = st.st_mtime
+                lower = fname.lower()
+                if lower.endswith(".gguf"):
+                    gguf_files += 1
+                if lower.endswith(weight_exts):
+                    weight_files += 1
+        return total_bytes, weight_files, gguf_files, total_files, latest_mtime
+
     for cat_name, cat_dir, _is_dataset in discover_category_roots(
         config,
         category=category,
@@ -346,56 +387,31 @@ def scan_model_dirs(
         for child in children:
             if child.name.startswith("."):
                 continue
-            if child.is_symlink() and not (is_flat_store and child.is_file()):
-                continue
-            if child.is_file():
-                try:
-                    st = child.stat()
-                except OSError:
+            try:
+                is_link = path_is_symlink(child)
+                if is_link and not (is_flat_store and path_is_file(child)):
                     continue
-                loose_bytes += st.st_size
-                loose_files += 1
-                loose_mtime = max(loose_mtime, st.st_mtime)
-                lower = child.name.lower()
-                if lower.endswith(".gguf"):
-                    loose_ggufs += 1
-                if any(lower.endswith(ext) for ext in WEIGHT_EXTENSIONS):
-                    loose_weights += 1
+                if path_is_file(child):
+                    st = child.stat()
+                    loose_bytes += st.st_size
+                    loose_files += 1
+                    if st.st_mtime > loose_mtime:
+                        loose_mtime = st.st_mtime
+                    lower = child.name.lower()
+                    if lower.endswith(".gguf"):
+                        loose_ggufs += 1
+                    if lower.endswith(weight_exts):
+                        loose_weights += 1
+                    continue
+            except OSError:
                 continue
 
-            if not child.is_dir():
+            if not path_is_dir(child):
                 continue
             if normalize_path(child) == all_resolved:
                 continue
 
-            total_bytes = 0
-            weight_files = 0
-            gguf_files = 0
-            total_files = 0
-            latest_mtime = 0.0
-            try:
-                latest_mtime = child.stat().st_mtime
-            except OSError:
-                pass
-
-            for dirpath, dirnames, filenames in os.walk(child):
-                dirnames[:] = [d for d in dirnames if d != ".git" and d != "__pycache__"]
-                for fname in filenames:
-                    fpath = Path(dirpath) / fname
-                    if fpath.is_symlink():
-                        continue
-                    try:
-                        st = fpath.stat()
-                    except OSError:
-                        continue
-                    total_bytes += st.st_size
-                    total_files += 1
-                    latest_mtime = max(latest_mtime, st.st_mtime)
-                    lower = fname.lower()
-                    if lower.endswith(".gguf"):
-                        gguf_files += 1
-                    if any(lower.endswith(ext) for ext in WEIGHT_EXTENSIONS):
-                        weight_files += 1
+            total_bytes, weight_files, gguf_files, total_files, latest_mtime = _aggregate_dir(child)
 
             if min_size is not None and total_bytes < min_size:
                 continue
@@ -492,9 +508,9 @@ def collect_disk_usage(
 
     for label, target in (("models", config.root), ("datasets", config.datasets_dir)):
         probe = target
-        while not probe.exists() and probe != probe.parent:
+        while not path_exists(probe) and probe != probe.parent:
             probe = probe.parent
-        if not probe.exists():
+        if not path_exists(probe):
             continue
         try:
             dev = probe.stat().st_dev
@@ -544,18 +560,18 @@ def resolve_model_target(config: WorkspaceConfig, ref: str) -> Path:
 
     # 1. Direct filesystem path (absolute or relative to CWD)
     direct = Path(cleaned).expanduser()
-    if direct.exists() or direct.is_symlink():
-        return direct.resolve() if direct.exists() else direct
+    if path_exists(direct) or path_is_symlink(direct):
+        return path_resolve(direct) if path_exists(direct) else direct
 
     # 2. Relative to workspace root
     rel_root = config.root / cleaned
-    if rel_root.exists() or rel_root.is_symlink():
-        return rel_root.resolve() if rel_root.exists() else rel_root
+    if path_exists(rel_root) or path_is_symlink(rel_root):
+        return path_resolve(rel_root) if path_exists(rel_root) else rel_root
 
     # 3. Symlink in all_dir
     in_all = config.all_dir / cleaned
-    if in_all.exists():
-        return in_all.resolve()
+    if path_exists(in_all):
+        return path_resolve(in_all)
 
     # 4. Exact filename or category/rel_path match across workspace models & dirs
     models = scan_models(config, include_datasets=True)
@@ -622,19 +638,19 @@ def _protected_paths(config: WorkspaceConfig) -> set[Path]:
 
 
 def _path_size(path: Path) -> int:
-    if path.is_symlink() or path.is_file():
+    if path_is_symlink(path) or path_is_file(path):
         try:
-            return path.lstat().st_size if path.is_symlink() else path.stat().st_size
+            return path.lstat().st_size if path_is_symlink(path) else path.stat().st_size
         except OSError:
             return 0
     total = 0
-    for dirpath, _dirnames, filenames in os.walk(path):
+    for current, _dirnames, filenames in walk_sorted(path, prune_dir_names={".git", "__pycache__"}):
         for fname in filenames:
-            fp = Path(dirpath) / fname
-            if fp.is_symlink():
-                continue
+            fp = current / fname
             try:
-                total += fp.stat().st_size
+                if os.path.islink(fp):
+                    continue
+                total += os.lstat(fp).st_size
             except OSError:
                 pass
     return total
@@ -642,12 +658,16 @@ def _path_size(path: Path) -> int:
 
 def _find_affected_all_links(config: WorkspaceConfig, target: Path) -> list[Path]:
     """Return symlinks inside ``config.all_dir`` that point to ``target`` or inside it."""
-    if not config.all_dir.is_dir():
+    if not path_is_dir(config.all_dir):
         return []
-    resolved_target = target.resolve()
+    resolved_target = path_resolve(target)
     affected: list[Path] = []
-    for entry in sorted(config.all_dir.iterdir()):
-        if not entry.is_symlink():
+    try:
+        entries = sorted(config.all_dir.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not path_is_symlink(entry):
             continue
         try:
             link_target = entry.resolve()
@@ -690,16 +710,16 @@ def plan_remove(config: WorkspaceConfig, refs: list[str]) -> RemovePlan:
 
     for ref in refs:
         target = resolve_model_target(config, ref)
-        resolved = target.resolve() if target.exists() else target
+        resolved = path_resolve(target) if path_exists(target) else target
         if resolved in protected:
             raise ValueError(f"Refusing to remove protected workspace path: {resolved}")
         # Refuse removing any ancestor of config.root
-        if resolved in config.root.resolve().parents:
+        if resolved in path_resolve(config.root).parents:
             raise ValueError(f"Refusing to remove ancestor of workspace root: {resolved}")
         if resolved in seen:
             continue
         seen.add(resolved)
-        is_dir = resolved.is_dir() and not resolved.is_symlink()
+        is_dir = path_is_dir(resolved) and not path_is_symlink(resolved)
         plan.targets.append(
             RemoveTarget(
                 path=resolved,
@@ -769,9 +789,9 @@ def plan_move(
 ) -> MovePlan:
     """Plan a safe model move/recategorize without touching disk."""
     source = resolve_model_target(config, source_ref)
-    resolved_src = source.resolve()
+    resolved_src = path_resolve(source)
     protected = _protected_paths(config)
-    if resolved_src in protected or resolved_src in config.root.resolve().parents:
+    if resolved_src in protected or resolved_src in path_resolve(config.root).parents:
         raise ValueError(f"Refusing to move protected workspace path: {resolved_src}")
 
     raw_dest = dest_ref.strip()
@@ -783,14 +803,14 @@ def plan_move(
     if raw_dest in config.category_dirs:
         dest_dir = config.category_dirs[raw_dest].expanduser().resolve()
         dest_path = dest_dir / resolved_src.name
-    elif "/" not in raw_dest and not raw_dest.startswith(".") and (config.root / raw_dest).is_dir():
+    elif "/" not in raw_dest and not raw_dest.startswith(".") and path_is_dir(config.root / raw_dest):
         dest_path = (config.root / raw_dest).resolve() / resolved_src.name
     else:
         candidate = Path(raw_dest).expanduser()
         if not candidate.is_absolute() and not raw_dest.startswith((".", "/")):
             candidate = config.root / candidate
-        candidate = candidate.resolve()
-        if candidate.is_dir():
+        candidate = path_resolve(candidate)
+        if path_is_dir(candidate):
             dest_path = candidate / resolved_src.name
         else:
             dest_path = candidate
@@ -798,11 +818,11 @@ def plan_move(
     if dest_path == resolved_src:
         raise ValueError(f"Source and destination are the same path: {resolved_src}")
 
-    is_dir = resolved_src.is_dir() and not resolved_src.is_symlink()
+    is_dir = path_is_dir(resolved_src) and not path_is_symlink(resolved_src)
     if is_dir and resolved_src in dest_path.parents:
         raise ValueError(f"Cannot move directory into itself: {resolved_src} -> {dest_path}")
 
-    if dest_path.exists() and not force:
+    if path_exists(dest_path) and not force:
         raise FileExistsError(
             f"Destination already exists: {dest_path} (pass --force to overwrite)"
         )
@@ -810,7 +830,7 @@ def plan_move(
     # Compute symlink updates in all_dir
     link_updates: list[tuple[Path, Path]] = []
     for link in _find_affected_all_links(config, resolved_src):
-        old_target = link.resolve()
+        old_target = path_resolve(link)
         if old_target == resolved_src:
             new_target = dest_path
         else:
@@ -841,8 +861,8 @@ def execute_move(
     errors: list[tuple[Path, str]] = []
     try:
         plan.destination.parent.mkdir(parents=True, exist_ok=True)
-        if plan.destination.exists() and force:
-            if plan.destination.is_dir() and not plan.destination.is_symlink():
+        if path_exists(plan.destination) and force:
+            if path_is_dir(plan.destination) and not path_is_symlink(plan.destination):
                 shutil.rmtree(plan.destination)
             else:
                 plan.destination.unlink()

@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .fs import path_exists, path_is_dir, path_is_file, path_is_symlink, path_resolve, walk_sorted
+
 DEFAULT_EXCLUDE_DIRS = {".git", "datasets", "dws", "ModelManage", "__pycache__", ".venv", "venv"}
 
 
@@ -56,8 +58,8 @@ def link_models(
     dry_run: bool = False,
 ) -> LinkReport:
     """Scan `root` for model files and symlink them into `target_dir`."""
-    resolved_root = root.expanduser().resolve()
-    resolved_target = target_dir.expanduser().resolve()
+    resolved_root = path_resolve(root.expanduser())
+    resolved_target = path_resolve(target_dir.expanduser())
     exts = _normalize_extensions(extensions)
     excludes = set(DEFAULT_EXCLUDE_DIRS)
     if exclude_dirs:
@@ -71,16 +73,20 @@ def link_models(
     # Track symlinks we plan to remove during dry-run so we can simulate rebuild/prune accurately.
     planned_removals: set[Path] = set()
 
-    if resolved_target.is_dir():
-        for entry in sorted(resolved_target.iterdir()):
-            if not entry.is_symlink():
+    if path_is_dir(resolved_target):
+        try:
+            target_entries = sorted(resolved_target.iterdir())
+        except OSError:
+            target_entries = []
+        for entry in target_entries:
+            if not path_is_symlink(entry):
                 continue
             if rebuild:
                 report.removed.append(entry)
                 planned_removals.add(entry)
                 if not dry_run:
                     entry.unlink()
-            elif prune and not entry.exists():
+            elif prune and not path_exists(entry):
                 report.pruned.append(entry)
                 planned_removals.add(entry)
                 if not dry_run:
@@ -88,17 +94,15 @@ def link_models(
 
     # Walk root recursively, pruning target_dir and excluded directory names.
     discovered: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(resolved_root):
-        current = Path(dirpath).resolve()
-        dirnames[:] = sorted(
-            d
-            for d in dirnames
-            if d not in excludes and (current / d).resolve() != resolved_target
-        )
-        for fname in sorted(filenames):
+    for current, _dirnames, filenames in walk_sorted(
+        resolved_root,
+        prune_dir_names=excludes,
+        prune_paths={resolved_target},
+    ):
+        for fname in filenames:
             if fname.lower().endswith(exts):
                 full_path = current / fname
-                if full_path.is_file() and not full_path.is_symlink():
+                if path_is_file(full_path) and not path_is_symlink(full_path):
                     discovered.append(full_path)
 
     planned_links: dict[str, Path] = {}
@@ -108,9 +112,9 @@ def link_models(
         link_path = resolved_target / filename
 
         # Check existing link or file on disk (unless scheduled for removal)
-        if link_path.is_symlink() and link_path not in planned_removals:
+        if path_is_symlink(link_path) and link_path not in planned_removals:
             try:
-                existing_resolved = link_path.resolve()
+                existing_resolved = path_resolve(link_path)
             except OSError:
                 existing_resolved = link_path
             if existing_resolved == source_path:
@@ -125,7 +129,7 @@ def link_models(
                 )
             continue
 
-        if link_path.exists() and link_path not in planned_removals:
+        if path_exists(link_path) and link_path not in planned_removals:
             report.collisions.append(
                 LinkCollision(
                     filename=filename,

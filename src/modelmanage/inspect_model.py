@@ -8,6 +8,8 @@ import os
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .fs import path_exists, path_is_dir, path_is_file, path_is_symlink, path_resolve
 from typing import Any
 
 from .cleanup import WEIGHT_EXTENSIONS
@@ -232,14 +234,15 @@ def _inspect_directory(path: Path, mtime: float) -> ModelInspection:
     gguf_count = 0
     safetensors_count = 0
 
-    for dirpath, dirnames, filenames in os.walk(path):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git" and d != "__pycache__")
-        for fname in sorted(filenames):
-            fp = Path(dirpath) / fname
-            if fp.is_symlink():
-                continue
+    from .fs import walk_sorted
+
+    for current, _dirnames, filenames in walk_sorted(path, prune_dir_names={".git", "__pycache__"}):
+        for fname in filenames:
+            fp = current / fname
             try:
-                sz = fp.stat().st_size
+                if os.path.islink(fp):
+                    continue
+                sz = os.lstat(fp).st_size
             except OSError:
                 continue
             total_bytes += sz
@@ -263,7 +266,7 @@ def _inspect_directory(path: Path, mtime: float) -> ModelInspection:
     metadata: dict[str, Any] = {}
 
     config_json = path / "config.json"
-    if config_json.is_file():
+    if path_is_file(config_json):
         try:
             if config_json.stat().st_size <= MAX_CONFIG_JSON_BYTES:
                 cfg = json.loads(config_json.read_text(encoding="utf-8"))
@@ -301,12 +304,12 @@ def _inspect_directory(path: Path, mtime: float) -> ModelInspection:
 
 def inspect_path(path: Path) -> ModelInspection:
     """Inspect a GGUF file, safetensors file, generic weight file, or model directory."""
-    resolved = path.expanduser().resolve()
-    if not resolved.exists():
+    resolved = path_resolve(path.expanduser())
+    if not path_exists(resolved):
         raise FileNotFoundError(f"Path not found: {resolved}")
 
     st = resolved.stat()
-    if resolved.is_dir():
+    if path_is_dir(resolved):
         return _inspect_directory(resolved, st.st_mtime)
 
     lower = resolved.name.lower()

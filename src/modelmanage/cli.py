@@ -34,6 +34,7 @@ from .dedupe import (
     scan_ggufs,
 )
 from .doctor import run_doctor
+from .fs import path_exists, path_is_dir, path_is_file, path_is_symlink, path_resolve, safe_iterdir
 from .formatting import Style, format_bytes, format_timestamp, render_table
 from .generator import (
     generate_dw_file,
@@ -515,7 +516,7 @@ def _cmd_cleanup(args: argparse.Namespace, config: WorkspaceConfig) -> int:
     seen_items: set[tuple[str, Path]] = set()
     excludes = args.exclude or []
     scan_roots = [config.root]
-    if config.datasets_dir.is_dir() and config.datasets_dir != config.root:
+    if path_is_dir(config.datasets_dir) and config.datasets_dir != config.root:
         scan_roots.append(config.datasets_dir)
 
     def _add_items(found: list[CleanupItem]) -> None:
@@ -590,8 +591,8 @@ def _cmd_cleanup(args: argparse.Namespace, config: WorkspaceConfig) -> int:
 
 
 def _cmd_dedupe(args: argparse.Namespace, config: WorkspaceConfig) -> int:
-    scan_root = Path(args.path).expanduser().resolve() if args.path else config.root
-    if not scan_root.is_dir():
+    scan_root = path_resolve(Path(args.path).expanduser()) if args.path else config.root
+    if not path_is_dir(scan_root):
         print(f"Error: not a directory: {scan_root}", file=sys.stderr)
         return 2
     if args.sample_mib <= 0 or args.chunk_mib <= 0:
@@ -1244,6 +1245,24 @@ def _cmd_self_upgrade(args: argparse.Namespace, _config: WorkspaceConfig | None 
     )
 
 
+def _cmd_version(_args: argparse.Namespace, _config: WorkspaceConfig | None = None) -> int:
+    print(f"modelmanage {__version__}")
+    return 0
+
+
+def _cmd_help(args: argparse.Namespace, _config: WorkspaceConfig | None = None) -> int:
+    parser = build_parser()
+    target = getattr(args, "topic", None)
+    if target:
+        try:
+            parser.parse_args([target, "--help"])
+        except SystemExit as exc:
+            return int(exc.code or 0)
+        return 0
+    parser.print_help()
+    return 0
+
+
 def _cmd_config(args: argparse.Namespace, config: WorkspaceConfig) -> int:
     search_paths = default_config_paths()
     env_vars = {
@@ -1277,7 +1296,7 @@ def _cmd_config(args: argparse.Namespace, config: WorkspaceConfig) -> int:
             "category_dirs": {k: str(v) for k, v in sorted(config.category_dirs.items())},
             "loaded_config_files": [str(p) for p in config.config_files],
             "default_search_paths": [
-                {"path": str(p), "exists": p.exists()} for p in search_paths
+                {"path": str(p), "exists": path_exists(p)} for p in search_paths
             ],
             "env_vars": env_vars,
         }
@@ -1319,7 +1338,7 @@ def _cmd_config(args: argparse.Namespace, config: WorkspaceConfig) -> int:
 
     print(f"\n{Style.bold('Default Config Search Order')}")
     for idx, p in enumerate(search_paths, start=1):
-        tag = Style.green("exists") if p.exists() else Style.dim("missing")
+        tag = Style.green("exists") if path_exists(p) else Style.dim("missing")
         print(f"  {idx}. {p} [{tag}]")
 
     return 0
@@ -1449,7 +1468,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="AI model downloading, manifest generation, tmux monitoring, linking, deduplication, and cleanup CLI.",
     )
     parser.add_argument(
-        "--version", action="version", version=f"%(prog)s {__version__}",
+        "-V", "--version", action="version", version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "--no-color", action="store_true",
+        help="Disable ANSI color output",
     )
     parser.add_argument(
         "--root", type=str, default=None,
@@ -1622,7 +1645,9 @@ def build_parser() -> argparse.ArgumentParser:
     dedupe_parser.set_defaults(handler=_cmd_dedupe)
 
     # 7. `stats`
-    stats_parser = subparsers.add_parser("stats", help="Show workspace disk usage, model counts, link health, and script counts")
+    stats_parser = subparsers.add_parser(
+        "stats", aliases=["status"], help="Show workspace disk usage, model counts, link health, and script counts"
+    )
     stats_parser.set_defaults(handler=_cmd_stats)
 
     # 8. `ls` (list models)
@@ -1735,6 +1760,13 @@ def build_parser() -> argparse.ArgumentParser:
     self_parser.add_argument("--force", action="store_true", help="Pull even if local ModelManage checkout has uncommitted changes")
     self_parser.set_defaults(handler=_cmd_self_upgrade)
 
+    # 18. `version` and `help` standard subcommands
+    version_parser = subparsers.add_parser("version", help="Print CLI version")
+    version_parser.set_defaults(handler=_cmd_version)
+    help_parser = subparsers.add_parser("help", help="Show help (optionally for a command)")
+    help_parser.add_argument("topic", nargs="?", default=None, help="Command to show help for")
+    help_parser.set_defaults(handler=_cmd_help)
+
     return parser
 
 
@@ -1742,17 +1774,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if not getattr(args, "handler", None):
-        # Print subcommand help if a group was invoked without a subcommand
-        if args.command in {"t", "dw", "tmux"}:
-            parser.parse_args([args.command, "--help"])
-        else:
-            parser.print_help()
-        return 0
-
+    prev_disabled = Style._forced_disabled
+    if args.no_color:
+        Style.set_enabled(False)
     try:
-        # Self-upgrade must not depend on a valid workspace/config file.
-        if args.handler is _cmd_self_upgrade:
+        if not getattr(args, "handler", None):
+            # Print subcommand help if a group was invoked without a subcommand
+            if args.command in {"t", "dw", "tmux"}:
+                parser.parse_args([args.command, "--help"])
+            else:
+                parser.print_help()
+            return 0
+
+        # Version/help and self-upgrade must not depend on a valid workspace/config file.
+        if args.handler in (_cmd_self_upgrade, _cmd_version, _cmd_help):
             return args.handler(args, None)
         config = WorkspaceConfig.resolve(
             root=args.root,
@@ -1763,11 +1798,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             config_file=args.config,
         )
         return args.handler(args, config)
+    except BrokenPipeError:
+        return 0
     except (FileNotFoundError, FileExistsError, ValueError, TmuxError) as exc:
         print(f"{Style.red('Error:')} {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
+    finally:
+        Style.set_enabled(not prev_disabled)
 
 
 if __name__ == "__main__":

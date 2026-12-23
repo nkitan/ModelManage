@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .cleanup import PROTECTED_TOP_DIRS, WEIGHT_EXTENSIONS
 from .config import WorkspaceConfig
+from .fs import path_exists, path_is_dir, path_is_symlink, walk_sorted
 from .generator import list_dw_files, next_dw_number
 from .manifest import list_t_files, next_t_number
 
@@ -49,30 +50,35 @@ def collect_stats(config: WorkspaceConfig) -> WorkspaceStats:
         config_files=config.config_files,
     )
 
-    if config.root.is_dir():
-        for entry in sorted(config.root.iterdir()):
-            if not entry.is_dir() or entry.is_symlink():
+    weight_exts = tuple(WEIGHT_EXTENSIONS)
+    if path_is_dir(config.root):
+        try:
+            root_entries = sorted(config.root.iterdir())
+        except OSError:
+            root_entries = []
+        for entry in root_entries:
+            if not path_is_dir(entry) or path_is_symlink(entry):
                 continue
             if entry.name in PROTECTED_TOP_DIRS or entry.name.startswith("."):
                 continue
 
             cat = CategoryStats(name=entry.name)
-            for dirpath, dirnames, filenames in os.walk(entry):
-                dirnames[:] = [d for d in dirnames if d != ".git"]
+            for current, _dirnames, filenames in walk_sorted(entry, prune_dir_names={".git"}):
                 for fname in filenames:
-                    fpath = Path(dirpath) / fname
-                    if fpath.is_symlink():
+                    fpath = current / fname
+                    try:
+                        if os.path.islink(fpath):
+                            continue
+                        st = os.lstat(fpath)
+                    except OSError:
                         continue
                     cat.total_files += 1
                     lower = fname.lower()
                     if lower.endswith(".gguf"):
                         cat.gguf_count += 1
-                    if any(lower.endswith(ext) for ext in WEIGHT_EXTENSIONS):
+                    if lower.endswith(weight_exts):
                         cat.weight_count += 1
-                    try:
-                        cat.total_bytes += fpath.stat().st_size
-                    except OSError:
-                        pass
+                    cat.total_bytes += st.st_size
             stats.categories.append(cat)
             stats.total_bytes += cat.total_bytes
             stats.total_ggufs += cat.gguf_count
@@ -80,24 +86,27 @@ def collect_stats(config: WorkspaceConfig) -> WorkspaceStats:
 
     stats.categories.sort(key=lambda c: c.total_bytes, reverse=True)
 
-    if config.datasets_dir.is_dir():
+    if path_is_dir(config.datasets_dir):
         stats.dataset_exists = True
-        for dirpath, dirnames, filenames in os.walk(config.datasets_dir):
-            dirnames[:] = [d for d in dirnames if d != ".git"]
+        for current, _dirnames, filenames in walk_sorted(config.datasets_dir, prune_dir_names={".git"}):
             for fname in filenames:
-                fpath = Path(dirpath) / fname
-                if fpath.is_symlink():
-                    continue
-                stats.dataset_files += 1
+                fpath = current / fname
                 try:
-                    stats.dataset_bytes += fpath.stat().st_size
+                    if os.path.islink(fpath):
+                        continue
+                    stats.dataset_bytes += os.lstat(fpath).st_size
+                    stats.dataset_files += 1
                 except OSError:
                     pass
 
-    if config.all_dir.is_dir():
-        for item in config.all_dir.iterdir():
-            if item.is_symlink():
-                if item.exists():
+    if path_is_dir(config.all_dir):
+        try:
+            all_entries = sorted(config.all_dir.iterdir())
+        except OSError:
+            all_entries = []
+        for item in all_entries:
+            if path_is_symlink(item):
+                if path_exists(item):
                     stats.valid_links += 1
                 else:
                     stats.dangling_links += 1

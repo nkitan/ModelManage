@@ -21,6 +21,12 @@ def use_color(stream=None) -> bool:
 class Style:
     """Lightweight ANSI color helper."""
 
+    _forced_disabled: bool = False
+
+    @classmethod
+    def set_enabled(cls, enabled: bool) -> None:
+        cls._forced_disabled = not enabled
+
     RESET = "\033[0m"
     BOLD = "\033[1m"
     DIM = "\033[2m"
@@ -32,6 +38,8 @@ class Style:
 
     @classmethod
     def wrap(cls, text: str, *codes: str, enabled: bool | None = None) -> str:
+        if cls._forced_disabled:
+            return text
         if enabled is None:
             enabled = use_color()
         if not enabled or not codes:

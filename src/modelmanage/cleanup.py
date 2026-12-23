@@ -9,6 +9,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .fs import path_exists, path_is_dir, path_is_file, path_is_symlink, path_resolve, walk_sorted
+
 PROTECTED_TOP_DIRS = {
     ".git",
     "all",
@@ -78,12 +80,12 @@ class CleanupSummary:
 
 def _dir_size(path: Path) -> int:
     total = 0
-    for dirpath, _, filenames in os.walk(path):
+    for current, _dirnames, filenames in walk_sorted(path, prune_dir_names={".git"}):
         for fname in filenames:
-            fp = Path(dirpath) / fname
+            fp = current / fname
             try:
-                if not fp.is_symlink():
-                    total += fp.stat().st_size
+                if not os.path.islink(fp):
+                    total += os.lstat(fp).st_size
             except OSError:
                 pass
     return total
@@ -108,17 +110,15 @@ def find_dangling_symlinks(
     exclude_patterns: list[str] | None = None,
 ) -> list[CleanupItem]:
     """Find broken symlinks under `search_root`."""
-    resolved = search_root.expanduser().resolve()
-    if not resolved.is_dir():
+    resolved = path_resolve(search_root.expanduser())
+    if not path_is_dir(resolved):
         return []
 
     items: list[CleanupItem] = []
-    for dirpath, dirnames, filenames in os.walk(resolved):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        current = Path(dirpath)
-        for name in sorted(filenames) + sorted(dirnames):
+    for current, _dirnames, filenames in walk_sorted(resolved, prune_dir_names={".git"}):
+        for name in filenames:
             candidate = current / name
-            if candidate.is_symlink() and not candidate.exists():
+            if path_is_symlink(candidate) and not path_exists(candidate):
                 if _is_excluded(candidate, resolved, exclude_patterns):
                     continue
                 try:
@@ -144,26 +144,29 @@ def find_partial_downloads(
     exclude_patterns: list[str] | None = None,
 ) -> list[CleanupItem]:
     """Find incomplete download artifacts (*.aria2, *.part, *.tmp, *.crdownload)."""
-    resolved = root.expanduser().resolve()
-    if not resolved.is_dir():
+    resolved = path_resolve(root.expanduser())
+    if not path_is_dir(resolved):
         return []
 
     now = time.time()
     min_age_seconds = max(0.0, min_age_hours * 3600.0)
     items: list[CleanupItem] = []
 
-    for dirpath, dirnames, filenames in os.walk(resolved):
-        current = Path(dirpath)
+    for current, _dirnames, filenames in walk_sorted(resolved):
         if current == resolved:
-            dirnames[:] = sorted(d for d in dirnames if d not in PROTECTED_TOP_DIRS)
+            rel_parts: tuple[str, ...] = ()
         else:
-            dirnames[:] = sorted(d for d in dirnames if d != ".git")
-
-        for fname in sorted(filenames):
+            try:
+                rel_parts = current.relative_to(resolved).parts
+            except ValueError:
+                continue
+        if rel_parts and rel_parts[0] in PROTECTED_TOP_DIRS:
+            continue
+        for fname in filenames:
             if not fname.lower().endswith(PARTIAL_EXTENSIONS):
                 continue
             fpath = current / fname
-            if fpath.is_symlink() or not fpath.is_file():
+            if path_is_symlink(fpath) or not path_is_file(fpath):
                 continue
             if _is_excluded(fpath, resolved, exclude_patterns):
                 continue
@@ -192,15 +195,14 @@ def find_empty_dirs(
     exclude_patterns: list[str] | None = None,
 ) -> list[CleanupItem]:
     """Find empty directories under `root` (excluding protected top-level dirs)."""
-    resolved = root.expanduser().resolve()
-    if not resolved.is_dir():
+    resolved = path_resolve(root.expanduser())
+    if not path_is_dir(resolved):
         return []
 
     items: list[CleanupItem] = []
     planned_empty: set[Path] = set()
 
-    for dirpath, dirnames, filenames in os.walk(resolved, topdown=False):
-        current = Path(dirpath)
+    for current, dirnames, filenames in reversed(list(walk_sorted(resolved))):
         if current == resolved:
             continue
         try:
@@ -230,8 +232,7 @@ def find_empty_dirs(
 
 
 def _contains_weight_files(directory: Path) -> bool:
-    for dirpath, dirnames, filenames in os.walk(directory):
-        dirnames[:] = [d for d in dirnames if d != ".git"]
+    for current, _dirnames, filenames in walk_sorted(directory, prune_dir_names={".git"}):
         for fname in filenames:
             lower = fname.lower()
             if any(lower.endswith(ext) for ext in WEIGHT_EXTENSIONS):
@@ -245,23 +246,23 @@ def find_weightless_repos(
     exclude_patterns: list[str] | None = None,
 ) -> list[CleanupItem]:
     """Find `<category>/<subdir>` directories that contain files but zero model weights."""
-    resolved = root.expanduser().resolve()
-    if not resolved.is_dir():
+    resolved = path_resolve(root.expanduser())
+    if not path_is_dir(resolved):
         return []
 
     items: list[CleanupItem] = []
     for cat_dir in sorted(resolved.iterdir()):
-        if not cat_dir.is_dir() or cat_dir.is_symlink():
+        if not path_is_dir(cat_dir) or path_is_symlink(cat_dir):
             continue
         if cat_dir.name in PROTECTED_TOP_DIRS or cat_dir.name.startswith("."):
             continue
         for sub_dir in sorted(cat_dir.iterdir()):
-            if not sub_dir.is_dir() or sub_dir.is_symlink():
+            if not path_is_dir(sub_dir) or path_is_symlink(sub_dir):
                 continue
             if _is_excluded(sub_dir, resolved, exclude_patterns):
                 continue
             # Skip completely empty dirs (handled by find_empty_dirs)
-            has_any_file = any(True for _, _, files in os.walk(sub_dir) if files)
+            has_any_file = any(True for _current, _dirs, files in walk_sorted(sub_dir) if files)
             if not has_any_file:
                 continue
             if not _contains_weight_files(sub_dir):
@@ -287,15 +288,15 @@ def execute_cleanup(items: list[CleanupItem], *, apply: bool = False) -> Cleanup
     for item in items:
         try:
             if item.action == "DELETE_LINK":
-                if item.path.is_symlink():
+                if path_is_symlink(item.path):
                     item.path.unlink()
                     summary.executed.append(item)
             elif item.action == "DELETE_FILE":
-                if item.path.is_file() and not item.path.is_symlink():
+                if path_is_file(item.path) and not path_is_symlink(item.path):
                     item.path.unlink()
                     summary.executed.append(item)
             elif item.action == "DELETE_DIR":
-                if item.path.is_dir() and not item.path.is_symlink():
+                if path_is_dir(item.path) and not path_is_symlink(item.path):
                     shutil.rmtree(item.path)
                     summary.executed.append(item)
         except OSError as exc:

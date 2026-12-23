@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .manifest import DownloadEntry, ParsedManifest, parse_manifest_file
+from .fs import path_exists, path_is_dir, path_is_file, path_resolve
 
 DW_FILE_RE = re.compile(r"^dw(\d+)\.sh$")
 
@@ -42,22 +43,29 @@ def shell_quote(value: str) -> str:
 
 def list_dw_files(dws_dir: Path) -> list[DwFileInfo]:
     """List `dw*.sh` files in `dws_dir`, sorted with numbered scripts in numeric order."""
-    if not dws_dir.is_dir():
+    if not path_is_dir(dws_dir):
         return []
     results: list[DwFileInfo] = []
-    for entry in dws_dir.iterdir():
-        if not entry.is_file() or not entry.name.endswith(".sh"):
+    try:
+        entries = sorted(os.scandir(dws_dir), key=lambda e: e.name)
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.endswith(".sh") or not entry.name.startswith("dw"):
             continue
-        if not entry.name.startswith("dw"):
+        try:
+            if not entry.is_file(follow_symlinks=True):
+                continue
+            st = entry.stat(follow_symlinks=True)
+        except OSError:
             continue
         match = DW_FILE_RE.match(entry.name)
         num = int(match.group(1)) if match else None
-        st = entry.stat()
         results.append(
             DwFileInfo(
                 name=entry.name,
                 number=num,
-                path=entry,
+                path=dws_dir / entry.name,
                 size=st.st_size,
                 mtime=st.st_mtime,
             )
@@ -69,19 +77,28 @@ def list_dw_files(dws_dir: Path) -> list[DwFileInfo]:
 def next_dw_number(*search_dirs: Path) -> int:
     """Determine the next `dw<X>.sh` number by scanning one or more directories."""
     max_num = 0
-    seen: set[Path] = set()
+    seen: set[str] = set()
     for directory in search_dirs:
-        if not directory or not directory.is_dir():
+        if not directory or not path_is_dir(directory):
             continue
-        resolved = directory.resolve()
+        resolved = str(path_resolve(directory))
         if resolved in seen:
             continue
         seen.add(resolved)
-        for entry in resolved.iterdir():
-            if not entry.is_file():
-                continue
-            match = DW_FILE_RE.match(entry.name)
-            if match:
+        try:
+            entries = os.scandir(resolved)
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                match = DW_FILE_RE.match(entry.name)
+                if not match:
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=True):
+                        continue
+                except OSError:
+                    continue
                 max_num = max(max_num, int(match.group(1)))
     return max_num + 1
 
@@ -95,16 +112,16 @@ def resolve_dw_file(dws_dir: Path, ref: str | None = None, root_dir: Path | None
         return numbered[-1].path
 
     candidate = Path(ref).expanduser()
-    if candidate.is_file():
-        return candidate.resolve()
+    if path_is_file(candidate):
+        return path_resolve(candidate)
 
     for base in [dws_dir, root_dir]:
         if base is None:
             continue
         for name in (ref, f"{ref}.sh", f"dw{ref}.sh"):
             path = base / name
-            if path.is_file():
-                return path.resolve()
+            if path_is_file(path):
+                return path_resolve(path)
 
     raise FileNotFoundError(f"Download script not found: {ref} (checked {dws_dir})")
 
@@ -724,12 +741,12 @@ def generate_dw_file(
 
     if not stdout_only:
         if output_path is not None:
-            resolved_output = output_path.expanduser().resolve()
+            resolved_output = path_resolve(output_path.expanduser())
             match = DW_FILE_RE.match(resolved_output.name)
             if match and script_num is None:
                 script_num = int(match.group(1))
         else:
-            target_dir = (output_dir or dws_dir).expanduser().resolve()
+            target_dir = path_resolve((output_dir or dws_dir).expanduser())
             target_dir.mkdir(parents=True, exist_ok=True)
             if script_num is None:
                 script_num = next_dw_number(dws_dir, target_dir)
@@ -737,7 +754,7 @@ def generate_dw_file(
                 raise ValueError(f"dw script number must be positive, got {script_num}")
             resolved_output = target_dir / f"dw{script_num}.sh"
 
-        if resolved_output.exists() and not force:
+        if path_exists(resolved_output) and not force:
             raise FileExistsError(
                 f"{resolved_output} already exists (pass --force to overwrite)"
             )

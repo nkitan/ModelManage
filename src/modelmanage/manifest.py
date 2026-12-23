@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from .fs import path_exists, path_is_dir, path_is_file, path_is_symlink, path_lexists, path_resolve
+
 DEFAULT_CATEGORY = "text"
 
 T_FILE_RE = re.compile(r"^t(\d+)$")
@@ -221,20 +223,27 @@ def get_filename_from_url(url: str) -> str:
 
 def list_t_files(ts_dir: Path) -> list[TFileInfo]:
     """Return all numbered `t<N>` files in `ts_dir`, sorted numerically."""
-    if not ts_dir.is_dir():
+    if not path_is_dir(ts_dir):
         return []
     results: list[TFileInfo] = []
-    for entry in ts_dir.iterdir():
-        if not entry.is_file():
-            continue
+    try:
+        entries = sorted(os.scandir(ts_dir), key=lambda e: e.name)
+    except OSError:
+        return []
+    for entry in entries:
         match = T_FILE_RE.match(entry.name)
         if not match:
             continue
-        st = entry.stat()
+        try:
+            if not entry.is_file(follow_symlinks=True):
+                continue
+            st = entry.stat(follow_symlinks=True)
+        except OSError:
+            continue
         results.append(
             TFileInfo(
                 number=int(match.group(1)),
-                path=entry,
+                path=ts_dir / entry.name,
                 size=st.st_size,
                 mtime=st.st_mtime,
             )
@@ -260,17 +269,17 @@ def resolve_t_file(ts_dir: Path, ref: str | None = None) -> Path:
         return existing[-1].path
 
     candidate = Path(ref).expanduser()
-    if candidate.is_file():
-        return candidate.resolve()
+    if path_is_file(candidate):
+        return path_resolve(candidate)
 
     in_ts = ts_dir / ref
-    if in_ts.is_file():
-        return in_ts.resolve()
+    if path_is_file(in_ts):
+        return path_resolve(in_ts)
 
     if ref.isdigit():
         numbered = ts_dir / f"t{ref}"
-        if numbered.is_file():
-            return numbered.resolve()
+        if path_is_file(numbered):
+            return path_resolve(numbered)
 
     raise FileNotFoundError(f"Manifest file not found: {ref} (checked {ts_dir})")
 
@@ -293,7 +302,7 @@ def create_t_file(
         raise ValueError(f"t file number must be positive, got {target_num}")
 
     target_path = ts_dir / f"t{target_num}"
-    if target_path.exists() and not force:
+    if path_exists(target_path) and not force:
         raise FileExistsError(
             f"{target_path} already exists (pass --force to overwrite)"
         )

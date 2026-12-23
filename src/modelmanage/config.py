@@ -9,6 +9,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .fs import path_exists, path_is_dir, path_is_file
+
 DEFAULT_EDITOR = "nvim"
 
 _PATH_KEY_ALIASES: dict[str, str] = {
@@ -45,7 +47,7 @@ def _resolve_executable_path(executable_path: Path | None = None) -> Path | None
     if not argv0 or argv0 in {"-c", "-m"}:
         return None
     candidate = Path(argv0).expanduser()
-    if candidate.is_file():
+    if path_is_file(candidate):
         return candidate.resolve()
     return None
 
@@ -189,7 +191,7 @@ def parse_config_file(
     Values may reference previously defined keys or ``{config_dir}`` via ``{var}``.
     """
     resolved_file = path.expanduser().resolve()
-    if resolved_file.is_dir():
+    if path_is_dir(resolved_file):
         raise ValueError(f"Config path is a directory, expected a file: {resolved_file}")
     try:
         text = resolved_file.read_text(encoding="utf-8")
@@ -300,7 +302,7 @@ def load_config_files(
         ordered.append(resolved)
 
     for conf_path in reversed(ordered):
-        if not conf_path.exists():
+        if not path_exists(conf_path):
             continue
         parsed = parse_config_file(conf_path, initial_vars=merged_vars)
         merged_paths.update(parsed.paths)
@@ -390,14 +392,14 @@ class WorkspaceConfig:
         """
         if config_file is not None:
             explicit = Path(config_file).expanduser().resolve()
-            if not explicit.exists():
+            if not path_exists(explicit):
                 raise FileNotFoundError(f"Config file not found: {explicit}")
             conf_paths, cat_dirs, conf_settings, loaded = load_config_files([explicit])
         elif config_paths is not None:
             conf_paths, cat_dirs, conf_settings, loaded = load_config_files(config_paths)
         elif env_conf := os.environ.get("MODELMANAGE_CONF", "").strip():
             explicit = Path(env_conf).expanduser().resolve()
-            if not explicit.exists():
+            if not path_exists(explicit):
                 raise FileNotFoundError(
                     f"Config file not found (MODELMANAGE_CONF): {explicit}"
                 )
