@@ -102,12 +102,44 @@ def run_doctor(
     if env_conf:
         report.checks.append(CheckItem("config", "MODELMANAGE_CONF", "ok", env_conf))
 
+    if config.sync_endpoint:
+        report.checks.append(
+            CheckItem("config", "sync_endpoint", "ok", config.sync_endpoint)
+        )
+    else:
+        report.checks.append(
+            CheckItem(
+                "config",
+                "sync_endpoint",
+                "info",
+                "not configured (set sync_endpoint under [model_manage] in mm.conf)",
+            )
+        )
+
+    if config.system_tag:
+        report.checks.append(
+            CheckItem("config", "system_tag", "ok", config.system_tag)
+        )
+
     # 2. Workspace directories
     report.checks.append(_check_dir("root", config.root, required=True))
     report.checks.append(_check_dir("dws_dir", config.dws_dir, required=False))
     report.checks.append(_check_dir("ts_dir", config.ts_dir, required=False))
     report.checks.append(_check_dir("all_dir", config.all_dir, required=False))
     report.checks.append(_check_dir("datasets_dir", config.datasets_dir, required=False))
+    for store_path in config.model_store_paths:
+        try:
+            exists = store_path.expanduser().is_dir()
+        except OSError:
+            exists = False
+        report.checks.append(
+            CheckItem(
+                "workspace",
+                f"model_store_paths: {store_path}",
+                "ok" if exists else "warn",
+                str(store_path) if exists else f"{store_path} (does not exist)",
+            )
+        )
 
     # Free space on root mount
     probe = config.root

@@ -81,21 +81,25 @@ You can override these via CLI flags, environment variables, or an `mm.conf` con
 ### Precedence Order (Highest to Lowest)
 
 1. CLI flags (`--root`, `--datasets-dir`, `--dws-dir`, `--ts-dir`, `--all-dir`, `--config`)
-2. Environment variables (`MODELMANAGE_ROOT`, `MODELMANAGE_DATASETS_DIR`, `MODELMANAGE_DWS_DIR`, `MODELMANAGE_TS_DIR`, `MODELMANAGE_ALL_DIR`)
+2. Environment variables (`MODELMANAGE_ROOT`, `MODELMANAGE_DATASETS_DIR`, `MODELMANAGE_DWS_DIR`, `MODELMANAGE_TS_DIR`, `MODELMANAGE_ALL_DIR`, `MODELMANAGE_EDITOR`, `MODELMANAGE_SYNC_ENDPOINT`, `MODELMANAGE_SYSTEM_TAG`, `MODELMANAGE_MODEL_STORE_PATHS`)
 3. Config files:
-   - Explicit `--config <path>` (CLI flag)
-   - `MODELMANAGE_CONF` environment variable (explicit path to an `mm.conf` file)
-   - Default search when neither `--config` nor `MODELMANAGE_CONF` is set:
+   - Explicit `--config <path>` (CLI flag; only this file is loaded)
+   - `MODELMANAGE_CONF` environment variable (explicit path; only this file is loaded)
+   - Default search when neither `--config` nor `MODELMANAGE_CONF` is set (all existing files are loaded and layered, highest priority first):
      - Priority 1: `~/.config/mm/mm.conf`
-     - Priority 2: `../mm.conf` relative to the current working directory, then `../mm.conf` relative to the `mm` executable (so a config beside the install is found when neither the home nor the CWD candidate exists)
+     - Priority 2: `../mm.conf` only when the current working directory is a `models` directory (portable external-drive layout)
+     - Priority 3: `<repo>/mm.conf` only when the running executable is `<repo>/dist/mm` (built zipapp checkout)
 4. Defaults derived from the current working directory
+
+Use `mm config` to see the active files, the exact default search paths for the current invocation, and whether each candidate exists.
 
 ### Config File (`mm.conf`)
 
 Relative paths inside `mm.conf` are resolved relative to the directory containing that `mm.conf` file (not the `mm` binary or CWD), making `../mm.conf` on an external drive portable across mount points. Values can also reference previously defined keys or `{config_dir}` using `{var}` templates:
 
 ```ini
-# ~/.config/mm/mm.conf (priority 1) or ../mm.conf (priority 2)
+# ~/.config/mm/mm.conf (priority 1), portable ../mm.conf (priority 2),
+# or <repo>/mm.conf when running <repo>/dist/mm (priority 3)
 root = ../..
 models_dir = {root}/models
 datasets_dir = {root}/datasets
@@ -104,12 +108,20 @@ ts_dir = {dws_dir}/ts
 all_dir = {models_dir}/all
 editor = nvim
 
+# Optional Podlab inventory sync and additional model stores:
+[model_manage]
+sync_endpoint = http://podlab.swj:8000/api/v1/lists/models/sync
+system_tag = my-host
+model_store_paths = ["/mnt/shared/models", "/mnt/localllms/all"]
+
 # Optional per-category model download path overrides:
 [categories]
 video = {models_dir}/video
 ```
 
-Supported aliases: `root` (`models_root`, `models_dir`), `datasets_dir` (`datasets_root`, `datasets`), `dws_dir` (`dws`), `ts_dir` (`ts`), `all_dir` (`all`), `editor` (`default_editor`, defaults to `nvim`; can also be overridden with `MODELMANAGE_EDITOR`). Built-in template variable: `{config_dir}` (the directory containing that `mm.conf`).
+Supported aliases: `root` (`models_root`, `models_dir`), `datasets_dir` (`datasets_root`, `datasets`), `dws_dir` (`dws`), `ts_dir` (`ts`), `all_dir` (`all`), `editor` (`default_editor`, defaults to `nvim`), `sync_endpoint` (`endpoint`), `system_tag`, and `model_store_paths`. Built-in template variable: `{config_dir}` (the directory containing that `mm.conf`).
+
+`model_store_paths` accepts a JSON list (`["/path/a", "/path/b"]`), a comma-separated list, or a single path. Relative entries resolve against the config file directory, and duplicates are ignored. Each configured location is scanned as an additional model store: a directory containing weight files directly (including symlinked weights such as `/mnt/localllms/all`) becomes one category, while any other directory has its top-level subdirectories scanned as categories. `MODELMANAGE_MODEL_STORE_PATHS` overrides the config value using `os.pathsep` (`:` on Linux) as the separator.
 
 ```bash
 export MODELMANAGE_CONF=/mnt/modelsext/models/ModelManage/mm.conf
@@ -119,6 +131,8 @@ export MODELMANAGE_DATASETS_DIR=/mnt/modelsext/datasets
 export MODELMANAGE_DWS_DIR=/mnt/modelsext/models/dws
 export MODELMANAGE_TS_DIR=/mnt/modelsext/models/dws/ts
 export MODELMANAGE_ALL_DIR=/mnt/modelsext/models/all
+export MODELMANAGE_SYNC_ENDPOINT=http://podlab.swj:8000/api/v1/lists/models/sync
+export MODELMANAGE_MODEL_STORE_PATHS=/mnt/shared/models:/mnt/localllms/all
 ```
 
 Because `datasets` defaults to the sibling directory of `--root`, mounting the external drive at any mount point (e.g. `/mnt/modelsext`, `/media/user/ext`) automatically resolves `<mount>/models` -> `<mount>/datasets`. Generated `dw<X>.sh` scripts also honor `MODELS_ROOT` and `DATASETS_ROOT` environment overrides at runtime.

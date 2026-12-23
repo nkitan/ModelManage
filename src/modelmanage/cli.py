@@ -1256,6 +1256,9 @@ def _cmd_config(args: argparse.Namespace, config: WorkspaceConfig) -> int:
             "MODELMANAGE_TS_DIR",
             "MODELMANAGE_ALL_DIR",
             "MODELMANAGE_EDITOR",
+            "MODELMANAGE_SYNC_ENDPOINT",
+            "MODELMANAGE_SYSTEM_TAG",
+            "MODELMANAGE_MODEL_STORE_PATHS",
         )
         if os.environ.get(key)
     }
@@ -1268,6 +1271,9 @@ def _cmd_config(args: argparse.Namespace, config: WorkspaceConfig) -> int:
             "ts_dir": str(config.ts_dir),
             "all_dir": str(config.all_dir),
             "editor": config.editor,
+            "sync_endpoint": config.sync_endpoint,
+            "system_tag": config.system_tag,
+            "model_store_paths": [str(p) for p in config.model_store_paths],
             "category_dirs": {k: str(v) for k, v in sorted(config.category_dirs.items())},
             "loaded_config_files": [str(p) for p in config.config_files],
             "default_search_paths": [
@@ -1285,6 +1291,12 @@ def _cmd_config(args: argparse.Namespace, config: WorkspaceConfig) -> int:
     print(f"  ts_dir:        {config.ts_dir}")
     print(f"  all_dir:       {config.all_dir}")
     print(f"  editor:        {config.editor}")
+    print(f"  sync_endpoint: {config.sync_endpoint or '(not configured)'}")
+    print(f"  system_tag:    {config.system_tag or '(hostname)'}")
+    if config.model_store_paths:
+        print(f"  model_stores:  {', '.join(str(p) for p in config.model_store_paths)}")
+    else:
+        print("  model_stores:  (none)")
 
     if config.category_dirs:
         print(f"\n{Style.bold('Category Overrides')}")
@@ -1461,7 +1473,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--config", type=str, default=None,
-        help="Explicit mm.conf path (default: $MODELMANAGE_CONF, then ~/.config/mm/mm.conf, then ../mm.conf)",
+        help=(
+            "Explicit mm.conf path (default: $MODELMANAGE_CONF, then "
+            "~/.config/mm/mm.conf, portable ../mm.conf when CWD is a models dir, "
+            "and repo mm.conf when running <repo>/dist/mm)"
+        ),
     )
 
     subparsers = parser.add_subparsers(dest="command", metavar="<command>")
@@ -1675,7 +1691,10 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_parser.set_defaults(handler=_cmd_doctor)
 
     # 15. `config` (show active configuration)
-    config_parser = subparsers.add_parser("config", help="Show resolved workspace paths, loaded mm.conf files, and env overrides")
+    config_parser = subparsers.add_parser(
+        "config",
+        help="Show resolved workspace paths, loaded mm.conf files, sync settings, model stores, and env overrides",
+    )
     config_parser.add_argument("--json", action="store_true", help="Output JSON")
     config_parser.set_defaults(handler=_cmd_config)
 

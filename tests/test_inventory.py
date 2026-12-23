@@ -332,6 +332,109 @@ class InventoryAndCommandsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 plan_move(cfg, str(cfg.root / "image" / "flux"), str(cfg.root / "image" / "flux" / "sub"))
 
+    def test_model_store_paths_scan_category_flat_and_symlink_stores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "models"
+            category = root / "text"
+            category.mkdir(parents=True)
+            (category / "Root-Model-Q4_K_M.gguf").write_bytes(b"R" * 8)
+            # Symlinks inside normal categories remain excluded (e.g. dedupe links).
+            (category / "Alias-Model-Q8_0.gguf").symlink_to(
+                category / "Root-Model-Q4_K_M.gguf"
+            )
+
+            parent_store = base / "shared" / "models"
+            (parent_store / "audio").mkdir(parents=True)
+            (parent_store / "audio" / "Whisper-7B.safetensors").write_bytes(b"W" * 12)
+            (parent_store / "all").mkdir()
+            (parent_store / "all" / "ignored.gguf").write_bytes(b"I" * 4)
+
+            flat_store = base / "flat"
+            flat_store.mkdir()
+            (flat_store / "Vision-8B-Q5_K_M.gguf").write_bytes(b"V" * 10)
+
+            canonical = base / "canonical-models"
+            canonical.mkdir()
+            target = canonical / "Linked-30B-Q8_0.gguf"
+            target.write_bytes(b"L" * 14)
+            symlink_store = base / "localllms-all"
+            symlink_store.mkdir()
+            (symlink_store / target.name).symlink_to(target)
+            (symlink_store / "broken.gguf").symlink_to(canonical / "missing.gguf")
+
+            missing_store = base / "missing"
+            conf = base / "mm.conf"
+            stores = [
+                str(parent_store),
+                str(flat_store),
+                str(symlink_store),
+                str(missing_store),
+                str(flat_store),
+            ]
+            conf.write_text(
+                f"root = {root}\n"
+                f"model_store_paths = {json.dumps(stores)}\n",
+                encoding="utf-8",
+            )
+            cfg = WorkspaceConfig.resolve(config_paths=[conf])
+            entries = scan_models(cfg)
+            names = sorted(entry.path.name for entry in entries)
+            self.assertEqual(
+                names,
+                [
+                    "Linked-30B-Q8_0.gguf",
+                    "Root-Model-Q4_K_M.gguf",
+                    "Vision-8B-Q5_K_M.gguf",
+                    "Whisper-7B.safetensors",
+                ],
+            )
+            by_name = {entry.path.name: entry for entry in entries}
+            self.assertEqual(by_name["Vision-8B-Q5_K_M.gguf"].category, "flat")
+            self.assertEqual(by_name["Vision-8B-Q5_K_M.gguf"].rel_path, "Vision-8B-Q5_K_M.gguf")
+            self.assertEqual(by_name["Whisper-7B.safetensors"].category, "audio")
+            self.assertEqual(by_name["Linked-30B-Q8_0.gguf"].category, "localllms-all")
+            self.assertEqual(by_name["Linked-30B-Q8_0.gguf"].size_bytes, 14)
+            self.assertNotIn("Alias-Model-Q8_0.gguf", by_name)
+
+            # Category filtering and dirs aggregation work across stores too.
+            only_flat = scan_models(cfg, category="flat")
+            self.assertEqual([e.path.name for e in only_flat], ["Vision-8B-Q5_K_M.gguf"])
+            dirs = scan_model_dirs(cfg, category="flat")
+            self.assertEqual(len(dirs), 1)
+            self.assertEqual(dirs[0].weight_files, 1)
+            self.assertEqual(dirs[0].total_bytes, 10)
+
+    def test_doctor_reports_sync_and_model_store_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "models"
+            root.mkdir()
+            store = base / "store"
+            store.mkdir()
+            missing = base / "missing"
+            conf = base / "mm.conf"
+            conf.write_text(
+                f"root = {root}\n"
+                "[model_manage]\n"
+                "sync_endpoint = http://localhost:9/sync\n"
+                "system_tag = testbox\n"
+                f'model_store_paths = ["{store}", "{missing}"]\n',
+                encoding="utf-8",
+            )
+            cfg = WorkspaceConfig.resolve(config_paths=[conf])
+            report = run_doctor(
+                cfg,
+                which=lambda _name: None,
+                tmux_runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+                home=Path(tmp),
+            )
+            by_name = {c.name: c for c in report.checks}
+            self.assertEqual(by_name["sync_endpoint"].status, "ok")
+            self.assertEqual(by_name["system_tag"].status, "ok")
+            self.assertEqual(by_name[f"model_store_paths: {store.resolve()}"].status, "ok")
+            self.assertEqual(by_name[f"model_store_paths: {missing.resolve()}"].status, "warn")
+
     def test_doctor_and_config_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = self._build_workspace(tmp)
@@ -361,6 +464,9 @@ class InventoryAndCommandsTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             cfg_json = json.loads(buf.getvalue())
             self.assertEqual(cfg_json["root"], str(cfg.root.resolve()))
+            self.assertIn("sync_endpoint", cfg_json)
+            self.assertIn("system_tag", cfg_json)
+            self.assertEqual(cfg_json["model_store_paths"], [])
 
             # CLI `rm` dry-run via main()
             buf = io.StringIO()

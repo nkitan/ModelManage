@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .cleanup import PROTECTED_TOP_DIRS, WEIGHT_EXTENSIONS
-from .config import WorkspaceConfig
+from .config import WorkspaceConfig, normalize_path
 
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGTPE]?i?B?)?\s*$", re.IGNORECASE)
 
@@ -143,25 +143,25 @@ def discover_category_roots(
     """Return ``(category_name, directory_path, is_dataset)`` pairs to scan."""
     entries: list[tuple[str, Path, bool]] = []
     seen_paths: set[Path] = set()
-    all_resolved = config.all_dir.expanduser().resolve()
+    all_resolved = normalize_path(config.all_dir)
 
     # 1. Explicit [categories] overrides from mm.conf first (authoritative name)
     for cat_name, cat_path in sorted(config.category_dirs.items()):
-        resolved = cat_path.expanduser().resolve()
+        resolved = normalize_path(cat_path)
         if resolved == all_resolved or resolved in seen_paths or not resolved.is_dir():
             continue
         seen_paths.add(resolved)
         entries.append((cat_name, resolved, False))
 
     # 2. Top-level directories in config.root
-    root_resolved = config.root.expanduser().resolve()
+    root_resolved = normalize_path(config.root)
     if config.root.is_dir():
         for child in sorted(config.root.iterdir()):
             if not child.is_dir() or child.is_symlink():
                 continue
             if child.name in PROTECTED_TOP_DIRS or child.name.startswith("."):
                 continue
-            resolved = child.resolve()
+            resolved = normalize_path(child)
             if resolved == all_resolved or resolved in seen_paths:
                 continue
             seen_paths.add(resolved)
@@ -170,7 +170,7 @@ def discover_category_roots(
     # 2b. Additional model store roots (`model_store_paths` in mm.conf)
     scanned_roots = {root_resolved}
     for store_path in config.model_store_paths:
-        store = store_path.expanduser().resolve()
+        store = normalize_path(store_path)
         if store in scanned_roots or store == all_resolved:
             continue
         if any(store == seen or seen in store.parents for seen in seen_paths):
@@ -183,9 +183,10 @@ def discover_category_roots(
         except OSError:
             continue
 
-        # A flat store with weight files directly inside becomes one category.
+        # A flat store with weight files (or valid weight symlinks) directly
+        # inside becomes one category. `Path.is_file()` follows symlinks.
         has_direct_weights = any(
-            f.is_file() and not f.is_symlink() and f.suffix.lower() in WEIGHT_EXTENSIONS
+            f.suffix.lower() in WEIGHT_EXTENSIONS and f.is_file()
             for f in store_children
         )
         if has_direct_weights:
@@ -200,7 +201,7 @@ def discover_category_roots(
                 continue
             if child.name in PROTECTED_TOP_DIRS or child.name.startswith("."):
                 continue
-            resolved = child.resolve()
+            resolved = normalize_path(child)
             if resolved == all_resolved or resolved in seen_paths:
                 continue
             seen_paths.add(resolved)
@@ -208,7 +209,7 @@ def discover_category_roots(
 
     # 3. Datasets directory (optional or explicitly requested)
     if include_datasets or (category is not None and category.lower() == "datasets"):
-        ds_resolved = config.datasets_dir.expanduser().resolve()
+        ds_resolved = normalize_path(config.datasets_dir)
         if ds_resolved.is_dir() and ds_resolved not in seen_paths:
             seen_paths.add(ds_resolved)
             entries.append(("datasets", ds_resolved, True))
@@ -233,7 +234,8 @@ def scan_models(
 ) -> list[ModelEntry]:
     """Scan the workspace for model weight files (and optionally datasets)."""
     exts = _normalize_extensions(extensions)
-    all_resolved = config.all_dir.expanduser().resolve()
+    all_resolved = normalize_path(config.all_dir)
+    flat_stores = {normalize_path(p) for p in config.model_store_paths}
     results: list[ModelEntry] = []
 
     for cat_name, cat_dir, is_dataset in discover_category_roots(
@@ -241,6 +243,11 @@ def scan_models(
         category=category,
         include_datasets=include_datasets,
     ):
+        cat_dir_resolved = normalize_path(cat_dir)
+        # A flat model store such as /mnt/localllms/all often contains only
+        # symlinked weights; allow those top-level links without indexing
+        # symlinks (e.g. dedupe links) inside normal category trees.
+        is_flat_store = cat_dir_resolved in flat_stores
         for dirpath, dirnames, filenames in os.walk(cat_dir):
             current = Path(dirpath)
             dirnames[:] = sorted(
@@ -248,12 +255,13 @@ def scan_models(
                 for d in dirnames
                 if d != ".git"
                 and d != "__pycache__"
-                and (current / d).resolve() != all_resolved
+                and normalize_path(current / d) != all_resolved
             )
             for fname in sorted(filenames):
                 fpath = current / fname
                 if fpath.is_symlink():
-                    continue
+                    if not (is_flat_store and current == cat_dir and fpath.is_file()):
+                        continue
                 lower = fname.lower()
                 if not is_dataset and exts and not lower.endswith(exts):
                     continue
@@ -314,7 +322,8 @@ def scan_model_dirs(
     reverse: bool = False,
 ) -> list[ModelDirEntry]:
     """Aggregate disk usage and weight counts per top-level model directory in each category."""
-    all_resolved = config.all_dir.expanduser().resolve()
+    all_resolved = normalize_path(config.all_dir)
+    flat_stores = {normalize_path(p) for p in config.model_store_paths}
     results: list[ModelDirEntry] = []
 
     for cat_name, cat_dir, _is_dataset in discover_category_roots(
@@ -322,6 +331,7 @@ def scan_model_dirs(
         category=category,
         include_datasets=include_datasets,
     ):
+        is_flat_store = normalize_path(cat_dir) in flat_stores
         try:
             children = sorted(cat_dir.iterdir())
         except OSError:
@@ -334,7 +344,9 @@ def scan_model_dirs(
         loose_mtime = 0.0
 
         for child in children:
-            if child.name.startswith(".") or child.is_symlink():
+            if child.name.startswith("."):
+                continue
+            if child.is_symlink() and not (is_flat_store and child.is_file()):
                 continue
             if child.is_file():
                 try:
@@ -353,7 +365,7 @@ def scan_model_dirs(
 
             if not child.is_dir():
                 continue
-            if child.resolve() == all_resolved:
+            if normalize_path(child) == all_resolved:
                 continue
 
             total_bytes = 0
@@ -596,16 +608,16 @@ def _protected_paths(config: WorkspaceConfig) -> set[Path]:
     protected: set[Path] = {
         Path("/").resolve(),
         Path.home().resolve(),
-        config.root.resolve(),
-        config.dws_dir.resolve(),
-        config.ts_dir.resolve(),
-        config.all_dir.resolve(),
-        config.datasets_dir.resolve(),
+        normalize_path(config.root),
+        normalize_path(config.dws_dir),
+        normalize_path(config.ts_dir),
+        normalize_path(config.all_dir),
+        normalize_path(config.datasets_dir),
     }
     for cat_path in config.category_dirs.values():
-        protected.add(cat_path.expanduser().resolve())
+        protected.add(normalize_path(cat_path))
     for name in PROTECTED_TOP_DIRS:
-        protected.add((config.root / name).resolve())
+        protected.add(normalize_path(config.root / name))
     return protected
 
 

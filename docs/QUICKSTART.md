@@ -30,7 +30,16 @@ mm --help
 
 ## 2. Point at Your Models Directory
 
-`mm` resolves paths in this order: CLI flags → `MODELMANAGE_*` env vars → config file (`--config`, else `$MODELMANAGE_CONF`, else `~/.config/mm/mm.conf` then `../mm.conf`) → current working directory.
+`mm` resolves paths in this order: CLI flags → `MODELMANAGE_*` env vars → config file → current working directory.
+
+Config file selection:
+
+1. `--config <path>` (only that file is loaded)
+2. `$MODELMANAGE_CONF` (only that file is loaded)
+3. Otherwise all existing default files are layered, highest priority first:
+   1. `~/.config/mm/mm.conf`
+   2. `../mm.conf` only when the current directory is a `models` directory
+   3. `<repo>/mm.conf` only when running `<repo>/dist/mm`
 
 Point `MODELMANAGE_CONF` at an `mm.conf` file in your shell profile (`~/.bashrc` or `~/.zshrc`):
 
@@ -38,7 +47,7 @@ Point `MODELMANAGE_CONF` at an `mm.conf` file in your shell profile (`~/.bashrc`
 export MODELMANAGE_CONF=/mnt/modelsext/models/ModelManage/mm.conf
 ```
 
-Or create `~/.config/mm/mm.conf` (or a portable `../mm.conf` on your external drive):
+Or create `~/.config/mm/mm.conf` (or a portable `../mm.conf` on your external drive when running from its `models/` directory):
 
 ```ini
 root = /mnt/modelsext/models
@@ -47,7 +56,14 @@ dws_dir = /mnt/modelsext/models/dws
 ts_dir = /mnt/modelsext/models/dws/ts
 all_dir = /mnt/modelsext/models/all
 editor = nvim
+
+[model_manage]
+sync_endpoint = http://podlab.swj:8000/api/v1/lists/models/sync
+system_tag = my-host
+model_store_paths = ["/mnt/shared/models", "/mnt/localllms/all"]
 ```
+
+Use `mm config` to verify which config files were loaded and which default search paths existed.
 
 Or export `MODELMANAGE_ROOT` in your shell profile (`~/.bashrc` or `~/.zshrc`):
 

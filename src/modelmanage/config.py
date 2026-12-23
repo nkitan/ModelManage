@@ -74,7 +74,11 @@ def default_config_paths(
     # Repo checkout/zipapp layout: <repo>/dist/mm -> <repo>/mm.conf.
     # Guard against arbitrary grandparent paths (e.g. ~/.local/bin/mm).
     exe = _resolve_executable_path(executable_path)
-    if exe is not None and exe.parent.name.lower() == "dist":
+    if (
+        exe is not None
+        and exe.parent.name.lower() == "dist"
+        and exe.name.lower() == "mm"
+    ):
         exe_repo_conf = (exe.parent.parent / "mm.conf").resolve()
         if exe_repo_conf not in paths:
             paths.append(exe_repo_conf)
@@ -105,11 +109,20 @@ def _expand_templates(
     return _TEMPLATE_VAR_RE.sub(_replace, value)
 
 
-def _resolve_conf_path(raw_value: str, base_dir: Path) -> Path:
+def normalize_path(raw_value: str | Path, base_dir: Path | None = None) -> Path:
+    """Normalize ``.``/``..`` lexically without touching the filesystem.
+
+    Config paths often point at unmounted external drives (including autofs
+    mounts). Calling ``Path.resolve()`` there can block waiting for an automount.
+    """
     expanded = Path(raw_value).expanduser()
-    if expanded.is_absolute():
-        return expanded.resolve()
-    return (base_dir / expanded).resolve()
+    if not expanded.is_absolute():
+        expanded = (base_dir or Path.cwd()) / expanded
+    return Path(os.path.normpath(str(expanded)))
+
+
+def _resolve_conf_path(raw_value: str, base_dir: Path) -> Path:
+    return normalize_path(raw_value, base_dir)
 
 
 @dataclass(frozen=True)
@@ -322,14 +335,14 @@ def _decode_model_store_paths(raw: str | None) -> tuple[Path, ...]:
     for item in items:
         if not isinstance(item, str) or not item.strip():
             continue
-        paths.append(Path(item.strip()).expanduser().resolve())
+        paths.append(normalize_path(item.strip()))
     return _dedupe_paths(paths)
 
 
 def _parse_env_path_list(raw: str) -> tuple[Path, ...]:
     """Parse ``MODELMANAGE_MODEL_STORE_PATHS`` separated by ``os.pathsep``."""
     paths = [
-        Path(item.strip()).expanduser().resolve()
+        normalize_path(item.strip())
         for item in raw.split(os.pathsep)
         if item.strip()
     ]

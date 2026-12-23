@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import subprocess
 import tempfile
@@ -41,6 +42,46 @@ class ConfigFileTests(unittest.TestCase):
                     (Path(tmp) / "mount" / "mm.conf").resolve(),
                     (Path(tmp) / "mount" / "model-tools" / "ModelManage" / "mm.conf").resolve(),
                 ],
+            )
+
+    def test_default_config_paths_ignore_accidental_parent_candidates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_home.mkdir()
+            home_conf = fake_home / ".config" / "mm" / "mm.conf"
+
+            # CWD ~/.config/mm must not make ~/.config/mm/mm.conf appear twice via ../
+            # Executable ~/.local/bin/mm must not guess ~/.local/mm.conf.
+            accidental_cwd = fake_home / ".config" / "mm"
+            accidental_cwd.mkdir(parents=True)
+            accidental_exe = fake_home / ".local" / "bin" / "mm"
+            accidental_exe.parent.mkdir(parents=True)
+            accidental_exe.write_text("", encoding="utf-8")
+
+            with mock.patch("pathlib.Path.home", return_value=fake_home):
+                paths = default_config_paths(
+                    cwd=accidental_cwd,
+                    executable_path=accidental_exe,
+                )
+            self.assertEqual(paths, [home_conf])
+
+            # A dist/ executable that is not named mm must not add <repo>/mm.conf.
+            repo = base / "repo"
+            dist_dir = repo / "dist"
+            dist_dir.mkdir(parents=True)
+            other_tool = dist_dir / "other"
+            other_tool.write_text("", encoding="utf-8")
+            models_cwd = base / "drive" / "models"
+            models_cwd.mkdir(parents=True)
+            with mock.patch("pathlib.Path.home", return_value=fake_home):
+                paths = default_config_paths(
+                    cwd=models_cwd,
+                    executable_path=other_tool,
+                )
+            self.assertEqual(
+                paths,
+                [home_conf, (base / "drive" / "mm.conf").resolve()],
             )
 
     def test_priority_layering_and_relative_paths(self):
@@ -136,17 +177,91 @@ class ConfigFileTests(unittest.TestCase):
             cfg_comma = WorkspaceConfig.resolve(config_paths=[comma_conf])
             self.assertEqual(cfg_comma.model_store_paths, (store_a.resolve(), store_b.resolve()))
 
+    def test_model_store_paths_dedupe_and_override_layering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store_a = base / "store_a"
+            store_b = base / "store_b"
+            low = base / "low.conf"
+            high = base / "high.conf"
+            low.write_text(
+                f'model_store_paths = ["{store_a}", "{store_b}"]\n',
+                encoding="utf-8",
+            )
+            high.write_text(
+                "model_store_paths = [\"./store_a\", \"./store_a\"]\n",
+                encoding="utf-8",
+            )
+            cfg = WorkspaceConfig.resolve(config_paths=[high, low])
+            self.assertEqual(cfg.model_store_paths, (store_a.resolve(),))
+
+            # An explicit empty list in a higher-priority file clears lower paths.
+            clear = base / "clear.conf"
+            clear.write_text("model_store_paths = []\n", encoding="utf-8")
+            cfg_clear = WorkspaceConfig.resolve(config_paths=[clear, low])
+            self.assertEqual(cfg_clear.model_store_paths, ())
+
     def test_invalid_model_store_paths_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             for content in (
                 "model_store_paths = [\"unterminated\"\n",
                 "model_store_paths = [1, 2]\n",
+                "model_store_paths = [true]\n",
                 'model_store_paths = ["ok", ""]\n',
+                'model_store_paths = ["ok", 3]\n',
             ):
                 conf = Path(tmp) / "bad.conf"
                 conf.write_text(content, encoding="utf-8")
                 with self.assertRaises(ValueError):
                     parse_config_file(conf)
+
+    def test_repo_mm_conf_uses_model_manage_format(self):
+        repo_conf = Path(__file__).resolve().parent.parent / "mm.conf"
+        parsed = parse_config_file(repo_conf)
+        self.assertIn("root", parsed.paths)
+        self.assertIn("sync_endpoint", parsed.settings)
+        self.assertTrue(parsed.settings["sync_endpoint"])
+        self.assertTrue(parsed.settings["system_tag"])
+        self.assertIsNotNone(parsed.model_store_paths)
+        self.assertGreaterEqual(len(parsed.model_store_paths or ()), 2)
+
+    def test_cli_config_json_exposes_sync_and_model_stores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "models"
+            root.mkdir()
+            store = base / "shared-models"
+            store.mkdir()
+            conf = base / "mm.conf"
+            conf.write_text(
+                f"root = {root}\n\n"
+                "[model_manage]\n"
+                "sync_endpoint = http://localhost:9/sync\n"
+                "system_tag = testbox\n"
+                f'model_store_paths = ["{store}"]\n',
+                encoding="utf-8",
+            )
+            clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith("MODELMANAGE_")
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = main(["--config", str(conf), "config", "--json"])
+                self.assertEqual(rc, 0)
+                payload = json.loads(buf.getvalue())
+                self.assertEqual(payload["sync_endpoint"], "http://localhost:9/sync")
+                self.assertEqual(payload["system_tag"], "testbox")
+                self.assertEqual(payload["model_store_paths"], [str(store.resolve())])
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = main(["--config", str(conf), "config"])
+                self.assertEqual(rc, 0)
+                text = buf.getvalue()
+                self.assertIn("http://localhost:9/sync", text)
+                self.assertIn("testbox", text)
+                self.assertIn(str(store.resolve()), text)
 
     def test_invalid_config_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
